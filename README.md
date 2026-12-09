@@ -163,7 +163,7 @@ Two of the three are easy; one is not:
 6. **Named entities** (`ner.py`) — spaCy (`en_core_web_sm`) pulls people / organizations /
    places from headline + body for the entity network (degrades to none if spaCy is absent).
 7. **Embeddings layer** (`embeddings_analysis.py`, below) — discovered topics, escalation
-   tone, and the anomalies list.
+   tone, and the topic-river streamgraph.
 8. **Render** (`render.py`) the report to `analysis/baltics-monitor.html` (+ the JSON, the
    tagged CSV, and the content-only artifact variant). The embeddings sections are
    spliced in here, after the numbers / timeline / words / entity sections.
@@ -210,8 +210,8 @@ What it does (scope = `content`, i.e. headline + body):
 4. **Label** each cluster with a KeyBERT-style, class-based-TF-IDF phrase (the term whose
    *meaning* sits closest to the cluster centroid), and **track topics across days** so a
    topic keeps its name + colour build to build.
-5. **Escalation-tone** scoring per article (cosine to anchor phrases), a **topic-river**
-   streamgraph, and an **anomalies** list of the most isolated stories.
+5. **Escalation-tone** scoring per article (cosine to anchor phrases) and a **topic-river**
+   streamgraph.
 
 
 **Model & install.** Default is `BAAI/bge-large-en-v1.5` via **fastembed** (ONNX, no torch —
@@ -223,7 +223,7 @@ broadcasters' **English** editions, so an English model fits.
 
 > **Read cluster names as an aid, not gospel:** they are unstable run-to-run and a
 > many-cluster scatter can't be made colour-blind-safe by colour alone — so the topic map is
-> a **navigation / anomaly-finding** aid. Every heavy dep (`fastembed`, `umap-learn`,
+> a **topic-navigation** aid. Every heavy dep (`fastembed`, `umap-learn`,
 > `bertopic`) is imported lazily and installed in a **non-fatal** CI step: if any fails, the
 > page falls back cleanly (BERTopic → built-in HDBSCAN; whole embedding stack missing → the
 > page builds with no embeddings sections).
@@ -247,10 +247,9 @@ Top to bottom:
    web view, a co-occurrence matrix view, and a per-entity dossier (mentions, tone, weekly
    trend, country split, neighbours).
 5. **Discovered topics — clusters found by meaning.**
-   A single panel titled *"Topic map & anomalies"* (one heading, no repeated "topics"
-   labels): the embeddings map (BERTopic/HDBSCAN topics, coloured and labelled), a
-   topic-river streamgraph, an escalation-tone heatmap, the clickable topic list beneath
-   the map, and an anomalies list. Built directly from the article embeddings.
+   A single panel titled *"Topic map"*: the embeddings map (BERTopic/HDBSCAN topics,
+   coloured and labelled), a topic-river streamgraph, an escalation-tone heatmap, and the
+   clickable topic list beneath the map. Built directly from the article embeddings.
 
 The design is a deliberate **Baltic woven-textile** look — a madder-red + gold + cream
 palette (deep-wine in dark mode), a patterned masthead, gold-framed panels, folk-sign

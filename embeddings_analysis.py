@@ -20,8 +20,6 @@ What it does, for the "content" scope — headline + full article body:
      genuinely off-topic stories fall out as "Other" noise).
   4. c-TF-IDF per cluster -> the terms most distinctive to that cluster, used as
      its semantic label/keywords. Points are coloured by cluster.
-  5. Cosine nearest-neighbours per article -> anomalies: the most ISOLATED
-     stories (far from everything else).
 
 Model: configurable. Default is a runnable, CI-light BGE base via fastembed
 (ONNX, no torch). BAAI/bge-large-en-v1.5 (the workshop's recommended, higher
@@ -112,14 +110,6 @@ def _umap(emb, n_components, min_dist):
     return UMAP(n_neighbors=n_neighbors, min_dist=min_dist, n_components=nc,
                 metric="cosine", random_state=42).fit_transform(emb)
 
-
-def _neighbors(emb, k=5):
-    """Cosine nearest neighbours (emb is unit-normalised, so dot == cosine)."""
-    sim = emb @ emb.T
-    np.fill_diagonal(sim, -1.0)
-    idx = np.argsort(-sim, axis=1)[:, :k]
-    iso = 1.0 - sim.max(axis=1)                        # isolation: far from everything
-    return idx, iso
 
 
 # ── hybrid defence filter: regex ∪ semantic (embedding) net ──────────────────
@@ -851,7 +841,6 @@ def build_view(df, scope, model):
 
     emb = get_embeddings(urls, texts, scope, model)
     xy = _umap(emb, n_components=2, min_dist=0.1)      # 2-D layout for the map
-    _nn, iso = _neighbors(emb, 5)
     raw = _cluster(emb, texts)                         # BERTopic/HDBSCAN labels (-1 = noise)
     raw = _reduce_noise(emb, raw)                      # fold border points out of noise
     # Up to 4 candidate terms per cluster, ranked KeyBERT-style — each phrase embedded with
@@ -952,7 +941,7 @@ def build_view(df, scope, model):
         pts.append({
             "x": round(float(xy[i, 0]), 3), "y": round(float(xy[i, 1]), 3),
             "h": r.headline, "s": config.SRC_LABEL[r.source], "d": str(r.scrape_date),
-            "u": r.url, "c": cid, "iso": round(float(iso[i]), 3),
+            "u": r.url, "c": cid,
             "to": round(float(tone[i]), 3),
         })
     return {"scope": scope, "model": model, "points": pts, "clusters": clusters,
@@ -982,16 +971,13 @@ EMB_CSS = """
   background:var(--ink);color:var(--bg);padding:8px 11px;border-radius:8px;max-width:300px;
   font-size:12.5px;line-height:1.4;box-shadow:0 6px 20px rgba(0,0,0,.3);}
 .emb-tip b{display:block;margin-bottom:3px;}.emb-tip .m{opacity:.72;font-size:11px;}
-.emb-anom{padding:14px 20px 18px;}
-.emb-anom h4{margin:0 0 8px;font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent);}
-.emb-anom ul{list-style:none;margin:0 0 14px;padding:0;max-height:320px;overflow:auto;}
-.emb-anom li{padding:7px 0;border-top:1px solid var(--border2);font-size:13px;}
-.emb-anom li:first-child{border-top:0;}
-.emb-anom a{color:var(--ink);text-decoration:none;display:block;}.emb-anom a:hover{color:var(--accent);}
-.emb-anom .src{display:block;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;
+.emb-toplist{padding:14px 20px 18px;}
+.emb-toplist ul{list-style:none;margin:0 0 14px;padding:0;max-height:320px;overflow:auto;}
+.emb-toplist li{padding:7px 0;border-top:1px solid var(--border2);font-size:13px;}
+.emb-toplist li:first-child{border-top:0;}
+.emb-toplist a{color:var(--ink);text-decoration:none;display:block;}.emb-toplist a:hover{color:var(--accent);}
+.emb-toplist .src{display:block;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;
   color:var(--faint);margin-top:2px;}
-.emb-badge{display:inline-block;font-size:10px;padding:1px 6px;border-radius:3px;margin-right:6px;
-  background:var(--accent);color:var(--bg);letter-spacing:.04em;}
 .emb-topic-item{border-top:1px solid var(--border2);}
 .emb-topic-item:first-child{border-top:0;}
 .emb-topic{display:flex;align-items:baseline;gap:9px;padding:8px 0;cursor:pointer;}
@@ -1101,7 +1087,7 @@ _EMB_SECTION = """
     <p class="section-h"><svg class="sec-sign" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="7" r="2.2"/><circle cx="14" cy="6" r="2.2"/><circle cx="10" cy="14" r="2.2"/><path d="M7.8 8.2 12 12M12.2 7.2 11 12"/></svg> Discovered topics — clusters found by meaning</p>
     <section class="panel">
       <div class="panel-h">
-        <h2>Topic map &amp; anomalies</h2>
+        <h2>Topic map</h2>
         <span class="hint mono">the clusters above, laid out and listed</span>
       </div>
       <div style="padding:14px 20px 0">
@@ -1142,10 +1128,8 @@ _EMB_SECTION = """
         <div class="emb-tip" id="toneTip"></div>
         <div class="tone-arts" id="toneArts"></div>
       </div>
-      <div class="emb-anom">
+      <div class="emb-toplist">
         <ul id="embTop"></ul>
-        <h4 id="embAnomH">Anomalies — the most isolated stories</h4>
-        <ul id="embAnom"></ul>
       </div>
     </section>
 """
@@ -1155,7 +1139,6 @@ _EMB_SCRIPT = r"""
   const EV = __EMB_DATA__;                       // {content:{points,clusters,...}}
   const scopes = Object.keys(EV).filter(k=>EV[k] && EV[k].points);
   if(!scopes.length) return;
-  const ANOM_N = 20;                             // how many most-isolated stories to list
   const isDark=()=>{const t=document.documentElement.getAttribute('data-theme');
     return t==='dark'||(t!=='light'&&matchMedia('(prefers-color-scheme:dark)').matches);};
   let cur = scopes[0];
@@ -1430,14 +1413,6 @@ _EMB_SCRIPT = r"""
       el.onclick=()=>{const ul=document.getElementById('arts-'+el.dataset.c);
         const open=ul.classList.toggle('open'); el.classList.toggle('open',open);};
     });
-    // anomalies (most isolated)
-    const li = arr => arr.map(p=>{
-      const nm=NAME[p.c]&&NAME[p.c]!=='Other'?`<span class="emb-badge">${NAME[p.c]}</span>`:'';
-      return `<li><a href="${p.u}" target="_blank" rel="noopener">${nm}${p.h}<span class="src">${p.s} · ${p.d}</span></a></li>`;
-    }).join('');
-    const anom=v.points.slice().sort((a,b)=>b.iso-a.iso).slice(0,ANOM_N);
-    document.getElementById('embAnomH').textContent=`Anomalies — the ${anom.length} most isolated stories`;
-    document.getElementById('embAnom').innerHTML = anom.length?li(anom):'<li>none</li>';
     renderChips(v); renderStream(v); setupStream();
     renderTone(v);
     layout(); draw();
@@ -1468,7 +1443,7 @@ _EMB_SCRIPT = r"""
   cvs.addEventListener('mousemove',e=>{const rc=cvs.getBoundingClientRect(),mx=e.clientX-rc.left,my=e.clientY-rc.top;
     const hh=nearest(mx,my); if(hh!==hover){hover=hh;draw();}
     if(hh>=0){const p=P[hh];cvs.style.cursor='pointer';
-      tip.innerHTML=`<b>${p.h}</b><span class="m">${p.s} · ${p.d}<br>topic: ${NAME[p.c]||'—'} · isolation ${p.iso}</span>`;
+      tip.innerHTML=`<b>${p.h}</b><span class="m">${p.s} · ${p.d}<br>topic: ${NAME[p.c]||'—'}</span>`;
       tip.style.opacity=1; let tx=mx+16,ty=my+16;
       if(tx+tip.offsetWidth>wrap.clientWidth)tx=mx-tip.offsetWidth-16;
       if(ty+tip.offsetHeight>cvs.clientHeight)ty=my-tip.offsetHeight-16;
