@@ -163,6 +163,106 @@ def hybrid_filter(df_all, model=DEFAULT_MODEL, pctl=None, floor=None, show=12):
     return df_all[final].reset_index(drop=True)
 
 
+# ── relevance filter: zero-shot NLI (ONNX, no torch) ─────────────────────────
+# Keep a headline if an NLI model entails config.NLI_HYPOTHESIS (that it is about
+# geopolitics/security/defence). Purpose-built for "is this text about X?", so it
+# replaces the brittle KEYWORDS stem list for recall. Runs on the same tokenizers +
+# onnxruntime stack as the embeddings (no transformers/torch); model + per-article
+# score are downloaded and cached once. config.NLI_* holds the model/hypothesis/bar.
+_NLI = {}   # lazy singleton: tok / sess / entailment+contradiction indices / input names
+
+
+def _nli_engine():
+    if _NLI:
+        return _NLI
+    import json
+    from huggingface_hub import hf_hub_download
+    from tokenizers import Tokenizer
+    import onnxruntime as ort
+    repo = config.NLI_REPO
+    cfg = json.load(open(hf_hub_download(repo, "config.json"), encoding="utf-8"))
+    id2label = {int(k): str(v).lower() for k, v in cfg["id2label"].items()}
+    tok = Tokenizer.from_file(hf_hub_download(repo, "tokenizer.json"))
+    tok.enable_truncation(max_length=256)
+    pad = tok.token_to_id("[PAD]")
+    tok.enable_padding(pad_id=pad if pad is not None else 0, pad_token="[PAD]")
+    sess = ort.InferenceSession(hf_hub_download(repo, config.NLI_FILE),
+                                providers=["CPUExecutionProvider"])
+    _NLI.update(
+        tok=tok, sess=sess,
+        ent=next(i for i, l in id2label.items() if "entail" in l),
+        con=next(i for i, l in id2label.items() if "contra" in l),
+        names={i.name for i in sess.get_inputs()})
+    return _NLI
+
+
+def _nli_prob(headlines, batch=32):
+    """P(relevant) per headline: softmax over {entailment, contradiction} of the
+    NLI logits for (headline, config.NLI_HYPOTHESIS). Batched ONNX inference."""
+    eng = _nli_engine()
+    tok, sess, ent, con, names = eng["tok"], eng["sess"], eng["ent"], eng["con"], eng["names"]
+    hyp = config.NLI_HYPOTHESIS
+    out = np.empty(len(headlines), dtype=np.float32)
+    for s in range(0, len(headlines), batch):
+        encs = tok.encode_batch([(h or "", hyp) for h in headlines[s:s + batch]])
+        feed = {"input_ids": np.array([e.ids for e in encs], dtype=np.int64),
+                "attention_mask": np.array([e.attention_mask for e in encs], dtype=np.int64)}
+        if "token_type_ids" in names:
+            feed["token_type_ids"] = np.array([e.type_ids for e in encs], dtype=np.int64)
+        logits = sess.run(None, feed)[0][:, [con, ent]]
+        logits = logits - logits.max(axis=1, keepdims=True)
+        p = np.exp(logits)
+        out[s:s + batch] = (p[:, 1] / p.sum(axis=1))
+    return out
+
+
+def nli_relevance(df_all):
+    """Per-article P(relevant), aligned to df_all rows, cached by URL so each run only
+    scores NEW headlines (incremental, like the embeddings). Raises on model failure."""
+    import json
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    path = os.path.join(CACHE_DIR, f"nli__{_slug(config.NLI_REPO)}.json")
+    cache = {}
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                cache = json.load(f)
+        except Exception:
+            cache = {}
+    urls = df_all["url"].astype(str).tolist()
+    heads = df_all["headline"].fillna("").astype(str).tolist()
+    todo = [(u, h) for u, h in zip(urls, heads) if u not in cache]
+    if todo:
+        scores = _nli_prob([h for _, h in todo])
+        for (u, _), sc in zip(todo, scores):
+            cache[u] = round(float(sc), 4)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+        print(f"[filter] nli: scored {len(todo)} new headline(s) ({len(cache)} cached total)")
+    return np.array([cache[u] for u in urls], dtype=np.float32)
+
+
+def nli_filter(df_all, threshold=None, show=12):
+    """Keep articles whose headline the NLI model judges relevant to geopolitics/
+    security/defence (P >= config.NLI_THRESHOLD). Raises on model failure so the caller
+    can fall back to the regex filter."""
+    thr = config.NLI_THRESHOLD if threshold is None else threshold
+    sims = nli_relevance(df_all)
+    mask = sims >= thr
+    print(f"[filter] nli: {int(mask.sum())}/{len(df_all)} relevant "
+          f"(P>={thr:.2f} of being about geopolitics/security/defence, model={config.NLI_REPO})")
+    if show:
+        heads = df_all["headline"].fillna("").astype(str).to_numpy()
+        border = np.where((sims >= thr - 0.15) & (sims < thr + 0.15))[0]
+        order = border[np.argsort(-sims[border])][:show]
+        if len(order):
+            print("[filter] borderline headlines (eyeball the cutoff):")
+            for i in order:
+                safe = heads[i][:80].encode("ascii", "replace").decode("ascii")  # cp1252 console safe
+                print(f"         {sims[i]:.3f} {'IN ' if sims[i] >= thr else 'OUT'} {safe}")
+    return df_all[mask].reset_index(drop=True)
+
+
 # ── escalation tone (embedding-anchored, no extra model) ─────────────────────
 # Tone = how much a story leans toward ESCALATION vs DE-ESCALATION, measured as
 # cosine to two small sets of anchor phrases. Reuses the article embeddings we
@@ -984,8 +1084,9 @@ EMB_CSS = """
 .emb-mom.up{color:var(--accent);} .emb-mom.down{color:var(--indigo);} .emb-mom.flat{color:var(--faint);}
 .emb-tonetime{padding:10px 20px 6px;}
 .emb-tonetime h4{margin:0 0 6px;font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent);}
-.ett-svg{display:block;width:100%;height:160px;overflow:visible;}
-.ett-ax{fill:var(--faint);font-size:10px;}
+.ett-svg{display:block;width:100%;height:150px;overflow:visible;}
+.ett-axis{display:flex;justify-content:space-between;margin-top:5px;font-size:11px;
+  color:var(--faint);font-variant-numeric:tabular-nums;letter-spacing:.02em;}
 .ett-zero{stroke:var(--border2);stroke-width:1;stroke-dasharray:3 3;}
 .emb-topic-item{border-top:1px solid var(--border2);}
 .emb-topic-item:first-child{border-top:0;}
@@ -1141,6 +1242,7 @@ _EMB_SECTION = """
         <h4>Is coverage heating up?</h4>
         <p class="tone-sub">Weekly mean escalation tone across <b>all</b> coverage, relative to the corpus norm (the dashed line). Above = a more escalatory week, below = more de-escalatory; the faint bars show how many articles landed that week (so a spike on thin weeks reads as noise).</p>
         <svg class="ett-svg" id="toneTime" preserveAspectRatio="none" role="img" aria-label="Weekly mean escalation tone across all coverage"></svg>
+        <div class="ett-axis"><span id="ettD0"></span><span id="ettD1"></span></div>
       </div>
       <div class="emb-toplist">
         <ul id="embTop"></ul>
@@ -1313,36 +1415,43 @@ _EMB_SCRIPT = r"""
   // dedicated topic selector for the river (chips); toggling re-renders the stream
   function renderToneTrend(v){
     const svg=document.getElementById('toneTime'); if(!svg) return;
+    const d0=document.getElementById('ettD0'), d1=document.getElementById('ettD1');
     const cssv=k=>getComputedStyle(document.documentElement).getPropertyValue(k).trim();
-    const dts=v.points.map(p=>p.d.slice(0,10)); if(!dts.length){svg.innerHTML='';return;}
+    const dts=v.points.map(p=>p.d.slice(0,10));
+    if(!dts.length){svg.innerHTML=''; if(d0)d0.textContent=''; if(d1)d1.textContent=''; return;}
     const minD=dts.reduce((a,b)=>a<b?a:b), maxD=dts.reduce((a,b)=>a>b?a:b);
     const weeks=spanKeys(minD,maxD,'week'), wi={}; weeks.forEach((k,i)=>wi[k]=i);
     const sum=weeks.map(()=>0), cnt=weeks.map(()=>0);
     v.points.forEach(p=>{const i=wi[dkey(p.d,'week')]; if(i==null)return; sum[i]+=(p.to||0); cnt[i]++;});
     const mean=weeks.map((_,i)=>cnt[i]?sum[i]/cnt[i]:null);
     let lo=0,hi=0; mean.forEach(x=>{if(x!=null){lo=Math.min(lo,x);hi=Math.max(hi,x);}});
-    const pad=(hi-lo)*0.2||0.08; lo-=pad; hi+=pad; if(hi<=lo){hi=0.1;lo=-0.1;}
-    const maxC=Math.max(1,...cnt), n=weeks.length;
-    const W=620,H=160,mL=6,mR=6,mT=10,mB=18;
-    const X=i=>mL+(n<2?0:i/(n-1))*(W-mL-mR), Y=val=>mT+(hi-val)/(hi-lo)*(H-mT-mB);
+    const pad=(hi-lo)*0.25||0.08; lo-=pad; hi+=pad; if(hi<=lo){hi=0.1;lo=-0.1;}
+    const maxC=Math.max(1,...cnt), n=weeks.length, n1=Math.max(1,n-1);
+    const W=1000,H=150,mT=12,mB=12,mL=8,mR=8;
+    const X=i=>mL+(n<2?(W-mL-mR)/2:i/n1*(W-mL-mR)), Y=val=>mT+(hi-val)/(hi-lo)*(H-mT-mB);
     const y0=Y(0), off=Math.max(0,Math.min(1,(y0-mT)/(H-mT-mB)));
-    const red=isDark()?'#d0574f':'#b02a37', blue=isDark()?'#3987e5':'#2a78d6';
-    let g='<defs><linearGradient id="ettGrad" x1="0" y1="0" x2="0" y2="1">'
-      +`<stop offset="0" stop-color="${red}" stop-opacity="0.14"/>`
-      +`<stop offset="${off.toFixed(3)}" stop-color="${red}" stop-opacity="0"/>`
-      +`<stop offset="${off.toFixed(3)}" stop-color="${blue}" stop-opacity="0"/>`
-      +`<stop offset="1" stop-color="${blue}" stop-opacity="0.14"/></linearGradient></defs>`;
-    g+=`<rect x="${mL}" y="${mT}" width="${W-mL-mR}" height="${(H-mT-mB).toFixed(1)}" fill="url(#ettGrad)"/>`;
-    const bw=Math.max(1,(W-mL-mR)/Math.max(1,n)*0.68);
-    cnt.forEach((c,i)=>{ if(!c) return; const h=c/maxC*(H-mT-mB)*0.6;
-      g+=`<rect x="${(X(i)-bw/2).toFixed(1)}" y="${(H-mB-h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" fill="${cssv('--grid')}" opacity="0.5"/>`;});
-    g+=`<line x1="${mL}" y1="${y0.toFixed(1)}" x2="${W-mR}" y2="${y0.toFixed(1)}" class="ett-zero"/>`;
-    let d='',pen=false;
-    mean.forEach((val,i)=>{ if(val==null){pen=false;return;} d+=(pen?'L':'M')+X(i).toFixed(1)+' '+Y(val).toFixed(1)+' '; pen=true; });
-    if(d) g+=`<path d="${d}" fill="none" stroke="${cssv('--ink')}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
-    g+=`<text class="ett-ax" x="${mL}" y="${H-5}">${dlabel(weeks[0],'week')}</text>`;
-    g+=`<text class="ett-ax" x="${W-mR}" y="${H-5}" text-anchor="end">${dlabel(weeks[n-1],'week')}</text>`;
+    const red=cssv('--accent')||'#b02a37', blue=cssv('--indigo')||'#2a78d6', ink=cssv('--ink');
+    let g='<defs><linearGradient id="ettFill" x1="0" y1="0" x2="0" y2="1">'
+      +`<stop offset="0" stop-color="${red}" stop-opacity="0.32"/>`
+      +`<stop offset="${off.toFixed(3)}" stop-color="${red}" stop-opacity="0.05"/>`
+      +`<stop offset="${off.toFixed(3)}" stop-color="${blue}" stop-opacity="0.05"/>`
+      +`<stop offset="1" stop-color="${blue}" stop-opacity="0.32"/></linearGradient></defs>`;
+    const bw=Math.max(1.5,(W-mL-mR)/n*0.5);
+    cnt.forEach((c,i)=>{ if(!c) return; const h=c/maxC*(H-mT-mB)*0.5;
+      g+=`<rect x="${(X(i)-bw/2).toFixed(1)}" y="${(H-mB-h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="0.8" fill="${cssv('--grid')}" opacity="0.55"/>`;});
+    let runs=[],cur=[];
+    mean.forEach((val,i)=>{ if(val==null){ if(cur.length){runs.push(cur);cur=[];} } else cur.push(i); });
+    if(cur.length)runs.push(cur);
+    runs.forEach(run=>{
+      if(run.length<2){ const i=run[0]; g+=`<circle cx="${X(i).toFixed(1)}" cy="${Y(mean[i]).toFixed(1)}" r="3" fill="${ink}"/>`; return; }
+      const pts=run.map(i=>`${X(i).toFixed(1)} ${Y(mean[i]).toFixed(1)}`);
+      g+=`<path d="M${X(run[0]).toFixed(1)} ${y0.toFixed(1)}L${pts.join('L')}L${X(run[run.length-1]).toFixed(1)} ${y0.toFixed(1)}Z" fill="url(#ettFill)" stroke="none"/>`;
+      g+=`<path d="M${pts.join('L')}" fill="none" stroke="${ink}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>`;
+    });
+    g+=`<line x1="0" y1="${y0.toFixed(1)}" x2="${W}" y2="${y0.toFixed(1)}" class="ett-zero" vector-effect="non-scaling-stroke"/>`;
     svg.setAttribute('viewBox',`0 0 ${W} ${H}`); svg.innerHTML=g;
+    if(d0)d0.textContent=dlabel(weeks[0],'week');
+    if(d1)d1.textContent=dlabel(weeks[n-1],'week');
   }
   function renderChips(v){
     const box=document.getElementById('streamTopics'); if(!box) return;

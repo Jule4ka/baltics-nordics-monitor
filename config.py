@@ -87,6 +87,18 @@ DEFENCE_ANCHORS = [
 SEMANTIC_PCTL = 60
 SEMANTIC_FLOOR = 0.0
 
+# ── Relevance filter: zero-shot NLI (option --filter nli, the recommended one) ─
+# Instead of a hand-written stem list, keep a headline if an NLI model ENTAILS the
+# hypothesis that it is about geopolitics/security/defence (scope: great-power
+# politics, war, foreign policy, security & defence, incl. hybrid/espionage/cyber/
+# borders). Runs on the tokenizers + onnxruntime stack already used for embeddings
+# (no transformers/torch); the model and the per-article score are downloaded and
+# cached once, then reused. Edit the hypothesis freely — it is plain English.
+NLI_REPO = "Xenova/nli-deberta-v3-base"          # pre-exported ONNX mirror of deberta-v3-base NLI
+NLI_FILE = "onnx/model_quantized.onnx"           # int8, ~180 MB; CPU-friendly
+NLI_HYPOTHESIS = "This text is about geopolitics, security, war, foreign policy or defence."
+NLI_THRESHOLD = 0.5                               # keep if P(relevant) >= this (0..1)
+
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; NordicsMonitor/1.0; research)"}
 
 # Site boilerplate to drop from article bodies (newsletter / correction / social prompts).

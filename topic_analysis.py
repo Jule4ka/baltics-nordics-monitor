@@ -43,17 +43,25 @@ def main():
     ap.add_argument("--embed-model", default=None,
                     help="embedding model id (default: bge-large via fastembed; "
                          "pass e.g. BAAI/bge-base-en-v1.5 for a lighter run)")
-    ap.add_argument("--filter", choices=["regex", "hybrid"], default="hybrid",
-                    help="matched-set filter. 'regex': headline KEYWORDS only (the original). "
-                         "'hybrid' (default): KEYWORDS regex UNION embedding similarity to the "
-                         "defence anchors in config.DEFENCE_ANCHORS — catches defence stories "
-                         "the regex misses. Falls back to regex if the embed stack is absent or "
-                         "--no-embed is set.")
+    ap.add_argument("--filter", choices=["nli", "hybrid", "regex"], default="nli",
+                    help="which articles count as relevant. 'nli' (default): a zero-shot NLI "
+                         "model judges whether each headline is about geopolitics/security/"
+                         "defence (config.NLI_*) — the recommended filter, no stem list. "
+                         "'hybrid': KEYWORDS regex UNION embedding similarity to config."
+                         "DEFENCE_ANCHORS. 'regex': headline KEYWORDS only (the original). "
+                         "nli/hybrid fall back to regex if their model stack is unavailable.")
     args = ap.parse_args()
 
     df_all = load_data()
+    if args.filter == "nli":
+        try:
+            import embeddings_analysis as emb
+            df = emb.nli_filter(df_all)
+        except Exception as e:
+            print(f"[filter] nli unavailable ({type(e).__name__}: {e}); regex only")
+            df = filter_themes(df_all)
     # Hybrid filter needs the embedding stack; with --no-embed (fast build) stay on regex.
-    if args.filter == "hybrid" and args.embed:
+    elif args.filter == "hybrid" and args.embed:
         try:
             import embeddings_analysis as emb
             df = emb.hybrid_filter(df_all, args.embed_model or emb.DEFAULT_MODEL)
