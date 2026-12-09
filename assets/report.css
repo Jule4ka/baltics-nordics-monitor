@@ -1,13 +1,13 @@
 
 /* Baltic folk palette: natural-linen day / dark-wool winter night, with a Latvian
    carmine-red accent, Baltic amber gold, folk indigo and forest green — the colours
-   of a woven josta belt, not the old brown-paper look. */
+   of a woven josta belt, not the old brown-paper look. Each section also carries its own folk hue. */
 :root{
-  --bg:#ece2cb; --panel:#f9f2e2; --ink:#241a13; --muted:#6b4a39; --faint:#9d8365;
-  --border:#bf982f; --border2:#e4d5ac; --accent:#a4243b; --gold:#bd8322; --green:#2f6b46;
+  --bg:#e7e8dd; --panel:#f5f5ec; --ink:#241a13; --muted:#6b4a39; --faint:#9d8365;
+  --border:#bf982f; --border2:#dcdccb; --accent:#a4243b; --gold:#bd8322; --green:#2f6b46;
   --indigo:#2c4a7a; --indigo2:#213b6b;
   --ee:#128a8a; --lv:#7c3f93; --lt:#b23a83;   /* Baltic country triad: teal / plum / rose — distinct from the entity-kind red/blue/green */
-  --grid:#d9c79b; --shadow:0 2px 4px rgba(70,35,15,.12),0 16px 36px rgba(70,35,15,.18);
+  --grid:#cfcfb8; --shadow:0 2px 4px rgba(70,35,15,.12),0 16px 36px rgba(70,35,15,.18);
 }
 @media (prefers-color-scheme:dark){
   :root{
@@ -19,11 +19,11 @@
   }
 }
 :root[data-theme=light]{
-  --bg:#ece2cb; --panel:#f9f2e2; --ink:#241a13; --muted:#6b4a39; --faint:#9d8365;
-  --border:#bf982f; --border2:#e4d5ac; --accent:#a4243b; --gold:#bd8322; --green:#2f6b46;
+  --bg:#e7e8dd; --panel:#f5f5ec; --ink:#241a13; --muted:#6b4a39; --faint:#9d8365;
+  --border:#bf982f; --border2:#dcdccb; --accent:#a4243b; --gold:#bd8322; --green:#2f6b46;
   --indigo:#2c4a7a; --indigo2:#213b6b;
   --ee:#128a8a; --lv:#7c3f93; --lt:#b23a83;   /* Baltic country triad: teal / plum / rose — distinct from the entity-kind red/blue/green */
-  --grid:#d9c79b; --shadow:0 2px 4px rgba(70,35,15,.12),0 16px 36px rgba(70,35,15,.18);
+  --grid:#cfcfb8; --shadow:0 2px 4px rgba(70,35,15,.12),0 16px 36px rgba(70,35,15,.18);
 }
 :root[data-theme=dark]{
   --bg:#15161c; --panel:#1e2028; --ink:#f2e7d1; --muted:#c3a98a; --faint:#8a7a68;
@@ -89,14 +89,14 @@ h1{font-family:"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Geo
 .stat-info:hover .info-pop,.stat-info.open .info-pop{opacity:1;visibility:visible;}
 main{padding:30px 0 10px;}
 .panel{background:var(--panel);border:3px solid var(--gold);border-radius:6px;
-  box-shadow:var(--shadow);overflow:hidden;outline:2px solid var(--accent);outline-offset:3px;
+  box-shadow:var(--shadow);overflow:hidden;outline:2px solid var(--sec,var(--accent));outline-offset:3px;
   margin-bottom:6px;}
 .panel-h{display:flex;justify-content:space-between;align-items:baseline;gap:12px;
-  padding:13px 20px;flex-wrap:wrap;background:var(--gold);
-  border-bottom:2px solid color-mix(in srgb,var(--accent) 55%,var(--gold));}
+  padding:13px 20px;flex-wrap:wrap;background:color-mix(in srgb,var(--sec,var(--gold)) 16%,var(--panel));
+  border-bottom:2px solid var(--sec,var(--gold));}
 .panel-h h2{margin:0;font-family:"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Georgia,serif;
-  font-size:18px;font-weight:700;letter-spacing:-.005em;color:#2b140f;}
-.panel-h .hint{font-size:12px;color:#5c3c1c;font-weight:500;}
+  font-size:18px;font-weight:700;letter-spacing:-.005em;color:var(--ink);}
+.panel-h .hint{font-size:12px;color:var(--muted);font-weight:500;}
 .mapwrap{position:relative;}
 #map{display:block;width:100%;height:560px;touch-action:none;}
 #legend{position:absolute;top:14px;right:14px;display:flex;flex-direction:column;gap:2px;
@@ -116,7 +116,7 @@ main{padding:30px 0 10px;}
 .section-h{margin:46px 0 8px;font-size:15px;letter-spacing:.16em;text-transform:uppercase;
   color:var(--muted);font-weight:700;display:flex;align-items:center;gap:13px;}
 .section-h::after{content:"";flex:1;height:2px;margin-left:6px;
-  background:linear-gradient(90deg,var(--gold),color-mix(in srgb,var(--gold) 20%,transparent) 70%,transparent);}
+  background:linear-gradient(90deg,var(--sec,var(--gold)),color-mix(in srgb,var(--sec,var(--gold)) 20%,transparent) 70%,transparent);}
 /* collapsible sections: each .section-h is a toggle; its body is hidden until opened */
 .section-h.act-h{cursor:pointer;user-select:none;}
 .section-h.act-h:hover{color:var(--accent);}
@@ -131,9 +131,16 @@ main{padding:30px 0 10px;}
   color:var(--muted);font-weight:700;display:flex;align-items:center;gap:10px;}
 .sub-h::after{content:"";flex:1;height:1px;
   background:linear-gradient(90deg,color-mix(in srgb,var(--gold) 55%,transparent),transparent 80%);}
-.sec-sign{width:32px;height:32px;flex:0 0 auto;color:var(--accent);padding:4px;
-  background:color-mix(in srgb,var(--gold) 26%,var(--panel));
-  border:2px solid var(--gold);border-radius:50%;box-shadow:0 2px 6px rgba(0,0,0,.12);}
+.sec-sign{width:32px;height:32px;flex:0 0 auto;color:var(--sec,var(--accent));padding:4px;
+  background:color-mix(in srgb,var(--sec,var(--gold)) 22%,var(--panel));
+  border:2px solid var(--sec,var(--gold));border-radius:50%;box-shadow:0 2px 6px rgba(0,0,0,.12);}
+/* per-section folk hue (carmine/indigo/gold/green/plum): colours the marker, rule,
+   panel outline and header band; the woven gold frame stays as the common thread */
+.hue-carmine{--sec:var(--accent);}
+.hue-indigo{--sec:var(--indigo);}
+.hue-gold{--sec:var(--gold);}
+.hue-green{--sec:var(--green);}
+.hue-plum{--sec:var(--lv);}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px;margin:16px 0 10px;}
 .card{background:var(--panel);border:1.5px solid var(--border);border-radius:7px;padding:15px 18px;
   border-top:5px solid var(--dot);box-shadow:var(--shadow);}
