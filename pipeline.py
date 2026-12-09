@@ -64,6 +64,27 @@ def fix_mojibake(s):
     return s
 
 
+def _canon_url(u):
+    """Canonical article key for dedup. Each source carries a stable numeric id that
+    survives slug/date edits (ERR news.err.ee/<id>/…, LRT lrt.lt/…/19/<id>/…,
+    LSM eng.lsm.lv/…/<date>-slug.a<id>/); a story re-slugged in place keeps that id but
+    gets a new URL string. Key on host + id so those collapse to one row. Falls back to
+    the path-normalised URL when no id is found, so nothing merges by accident."""
+    if not isinstance(u, str):
+        return u
+    u = u.split("?")[0].split("#")[0].strip().rstrip("/")
+    m = re.match(r"https?://([^/]+)(/.*)?$", u)
+    host = (m.group(1).lower().replace("www.", "") if m else u)
+    path = (m.group(2) or "") if m else ""
+    lsm = re.search(r"\.a(\d+)", path)              # LSM: trailing .a<id>
+    if lsm:
+        idv = "a" + lsm.group(1)
+    else:
+        nums = re.findall(r"\d{6,}", path)          # ERR/LRT: the long numeric id
+        idv = max(nums, key=len) if nums else None
+    return host + "/" + idv if idv else (host + path)
+
+
 def load_data():
     frames = []
     for src, path in FILES.items():
@@ -72,10 +93,13 @@ def load_data():
         d["headline"] = d["headline"].map(fix_mojibake).str.replace("�", " ", regex=False).str.strip()
         frames.append(d[["url", "headline", "scrape_date", "source"]])
     df = pd.concat(frames, ignore_index=True)
-    # Dedupe on URL only: this drops exact repeats but KEEPS re-slugged copies of a
-    # story whose headline ERR edited (same numeric id, new slug) — those edits are
-    # editorially interesting and we want to see them as distinct rows.
-    df = df.dropna(subset=["url", "headline"]).drop_duplicates("url").reset_index(drop=True)
+    df = df.dropna(subset=["url", "headline"])
+    # Dedupe on a canonical article id, not the raw URL: ERR (and the others) sometimes
+    # re-slug a story in place (e.g. "2-years" → "two-years"), giving the same article two
+    # URL strings. Keying on the stable numeric id collapses those to one row, keeping the
+    # first-seen copy. (We used to keep them apart for the revised-headlines view, since
+    # removed.)
+    df = df.loc[~df["url"].map(_canon_url).duplicated()].reset_index(drop=True)
     return df
 
 
@@ -96,68 +120,6 @@ def _now_ams():
     except Exception:
         s = now.strftime("%Y-%m-%d %H:%M UTC")
         return s, now.strftime("%Y-%m-%d %H:%M:%S UTC")
-
-
-def _fmt_ams(dt_str):
-    """A UTC 'YYYY-MM-DD_HH.MM.SS' scrape stamp -> 'DD Mon HH:MM' in Amsterdam time
-    (DST-aware). Scrapes run in CI on a UTC clock, so the raw stamp is UTC; the
-    'Amsterdam time' label lives in the section caption. Falls back to the date."""
-    try:
-        from zoneinfo import ZoneInfo
-        dt = datetime.datetime.strptime(str(dt_str), "%Y-%m-%d_%H.%M.%S")
-        dt = dt.replace(tzinfo=datetime.timezone.utc)
-        return dt.astimezone(ZoneInfo("Europe/Amsterdam")).strftime("%d %b %H:%M")
-    except Exception:
-        return str(dt_str)[:10]
-
-
-def find_edits():
-    """Same story, changed headline. ERR re-slugs a URL when it edits a headline
-    while keeping the numeric article id (news.err.ee/<id>/<slug>); load_data
-    dedupes by URL, so BOTH versions survive as distinct rows. Group by that id,
-    keep articles seen under >1 distinct headline, and return them newest-change-
-    first, each with its ordered headline versions and when each was first captured.
-    Only DEFENCE/geopolitics stories are reported (an id counts if ANY of its headline
-    versions hits KEYWORDS) — headline edits on unrelated news aren't interesting here.
-    (Only ERR exposes a stable per-article id, so only ERR edits are detected.)"""
-    frames = []
-    for src, path in FILES.items():
-        try:
-            d = pd.read_csv(path, encoding="utf-8")
-        except Exception:
-            continue
-        d["source"] = src
-        d["headline"] = d["headline"].map(fix_mojibake).str.replace("�", " ", regex=False).str.strip()
-        d["aid"] = d["url"].str.extract(r"news\.err\.ee/(\d+)")[0] if src == "err_ee" else None
-        frames.append(d)
-    if not frames:
-        return []
-    df = pd.concat(frames, ignore_index=True).dropna(subset=["aid", "url", "headline"])
-    when = "scrape_datetime" if "scrape_datetime" in df.columns else "scrape_date"
-    df = df.sort_values(when).drop_duplicates("url")          # first-seen row per URL
-    # keep only ids that are defence-related in at least one of their headline versions
-    matched = df["headline"].str.contains(KEYWORDS, case=False, na=False, regex=True)
-    defence_ids = set(df.loc[matched, "aid"])
-    edits = []
-    for aid, g in df.groupby("aid"):
-        if aid not in defence_ids:                            # skip non-defence stories
-            continue
-        g = g.sort_values(when)
-        versions, seen, last_raw = [], set(), ""
-        for r in g.itertuples():
-            if r.headline in seen:
-                continue
-            seen.add(r.headline)
-            last_raw = str(getattr(r, when))                  # raw UTC stamp, sortable
-            versions.append({"h": r.headline, "u": r.url, "d": str(r.scrape_date),
-                             "t": _fmt_ams(getattr(r, when))})   # 'DD Mon HH:MM' Amsterdam
-        if len(versions) < 2:                                 # unchanged -> not an edit
-            continue
-        edits.append({"id": str(aid), "source": SRC_LABEL.get(g.iloc[0]["source"], ""),
-                      "n": len(versions), "versions": versions, "last": last_raw})
-    edits.sort(key=lambda e: e["last"], reverse=True)         # newest change first (raw UTC)
-    print(f"[edits] {len(edits)} article(s) had their headline revised after publishing")
-    return edits
 
 
 def filter_themes(df):
@@ -304,5 +266,5 @@ def build_payload(df, keywords, shares):
         "points": points, "keywords": keywords,
         "shares": shares, "map": BALTIC_MAP, "coverage": coverage,
         "homes": {SRC_CODE[s]: SRC_HOME[s] for s in SRC_HOME},
-        "edits": find_edits(), "entities": entities,
+        "entities": entities,
     }
