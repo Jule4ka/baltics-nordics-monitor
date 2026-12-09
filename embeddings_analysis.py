@@ -978,6 +978,15 @@ EMB_CSS = """
 .emb-toplist a{color:var(--ink);text-decoration:none;display:block;}.emb-toplist a:hover{color:var(--accent);}
 .emb-toplist .src{display:block;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;
   color:var(--faint);margin-top:2px;}
+.emb-topic .kw{flex:1;min-width:0;}
+.emb-spark{width:58px;height:16px;flex:0 0 auto;align-self:center;opacity:.85;}
+.emb-mom{flex:0 0 auto;align-self:center;font-size:11px;font-variant-numeric:tabular-nums;min-width:50px;text-align:right;}
+.emb-mom.up{color:var(--accent);} .emb-mom.down{color:var(--indigo);} .emb-mom.flat{color:var(--faint);}
+.emb-tonetime{padding:10px 20px 6px;}
+.emb-tonetime h4{margin:0 0 6px;font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent);}
+.ett-svg{display:block;width:100%;height:160px;overflow:visible;}
+.ett-ax{fill:var(--faint);font-size:10px;}
+.ett-zero{stroke:var(--border2);stroke-width:1;stroke-dasharray:3 3;}
 .emb-topic-item{border-top:1px solid var(--border2);}
 .emb-topic-item:first-child{border-top:0;}
 .emb-topic{display:flex;align-items:baseline;gap:9px;padding:8px 0;cursor:pointer;}
@@ -1084,8 +1093,8 @@ EMB_CSS = """
 """
 
 _EMB_SECTION = """
-    <p class="section-h"><svg class="sec-sign" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="7" r="2.2"/><circle cx="14" cy="6" r="2.2"/><circle cx="10" cy="14" r="2.2"/><path d="M7.8 8.2 12 12M12.2 7.2 11 12"/></svg> Discovered topics — clusters found by meaning</p>
-    <section class="panel">
+    <p class="section-h hue-plum"><svg class="sec-sign" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="7" r="2.2"/><circle cx="14" cy="6" r="2.2"/><circle cx="10" cy="14" r="2.2"/><path d="M7.8 8.2 12 12M12.2 7.2 11 12"/></svg> Discovered topics — clusters found by meaning</p>
+    <section class="panel hue-plum">
       <div class="panel-h">
         <h2>Topic map</h2>
         <span class="hint mono">the clusters above, laid out and listed</span>
@@ -1127,6 +1136,11 @@ _EMB_SECTION = """
         <div class="tone-heat" id="toneHeat"></div>
         <div class="emb-tip" id="toneTip"></div>
         <div class="tone-arts" id="toneArts"></div>
+      </div>
+      <div class="emb-tonetime">
+        <h4>Is coverage heating up?</h4>
+        <p class="tone-sub">Weekly mean escalation tone across <b>all</b> coverage, relative to the corpus norm (the dashed line). Above = a more escalatory week, below = more de-escalatory; the faint bars show how many articles landed that week (so a spike on thin weeks reads as noise).</p>
+        <svg class="ett-svg" id="toneTime" preserveAspectRatio="none" role="img" aria-label="Weekly mean escalation tone across all coverage"></svg>
       </div>
       <div class="emb-toplist">
         <ul id="embTop"></ul>
@@ -1297,6 +1311,39 @@ _EMB_SCRIPT = r"""
     });
   }
   // dedicated topic selector for the river (chips); toggling re-renders the stream
+  function renderToneTrend(v){
+    const svg=document.getElementById('toneTime'); if(!svg) return;
+    const cssv=k=>getComputedStyle(document.documentElement).getPropertyValue(k).trim();
+    const dts=v.points.map(p=>p.d.slice(0,10)); if(!dts.length){svg.innerHTML='';return;}
+    const minD=dts.reduce((a,b)=>a<b?a:b), maxD=dts.reduce((a,b)=>a>b?a:b);
+    const weeks=spanKeys(minD,maxD,'week'), wi={}; weeks.forEach((k,i)=>wi[k]=i);
+    const sum=weeks.map(()=>0), cnt=weeks.map(()=>0);
+    v.points.forEach(p=>{const i=wi[dkey(p.d,'week')]; if(i==null)return; sum[i]+=(p.to||0); cnt[i]++;});
+    const mean=weeks.map((_,i)=>cnt[i]?sum[i]/cnt[i]:null);
+    let lo=0,hi=0; mean.forEach(x=>{if(x!=null){lo=Math.min(lo,x);hi=Math.max(hi,x);}});
+    const pad=(hi-lo)*0.2||0.08; lo-=pad; hi+=pad; if(hi<=lo){hi=0.1;lo=-0.1;}
+    const maxC=Math.max(1,...cnt), n=weeks.length;
+    const W=620,H=160,mL=6,mR=6,mT=10,mB=18;
+    const X=i=>mL+(n<2?0:i/(n-1))*(W-mL-mR), Y=val=>mT+(hi-val)/(hi-lo)*(H-mT-mB);
+    const y0=Y(0), off=Math.max(0,Math.min(1,(y0-mT)/(H-mT-mB)));
+    const red=isDark()?'#d0574f':'#b02a37', blue=isDark()?'#3987e5':'#2a78d6';
+    let g='<defs><linearGradient id="ettGrad" x1="0" y1="0" x2="0" y2="1">'
+      +`<stop offset="0" stop-color="${red}" stop-opacity="0.14"/>`
+      +`<stop offset="${off.toFixed(3)}" stop-color="${red}" stop-opacity="0"/>`
+      +`<stop offset="${off.toFixed(3)}" stop-color="${blue}" stop-opacity="0"/>`
+      +`<stop offset="1" stop-color="${blue}" stop-opacity="0.14"/></linearGradient></defs>`;
+    g+=`<rect x="${mL}" y="${mT}" width="${W-mL-mR}" height="${(H-mT-mB).toFixed(1)}" fill="url(#ettGrad)"/>`;
+    const bw=Math.max(1,(W-mL-mR)/Math.max(1,n)*0.68);
+    cnt.forEach((c,i)=>{ if(!c) return; const h=c/maxC*(H-mT-mB)*0.6;
+      g+=`<rect x="${(X(i)-bw/2).toFixed(1)}" y="${(H-mB-h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" fill="${cssv('--grid')}" opacity="0.5"/>`;});
+    g+=`<line x1="${mL}" y1="${y0.toFixed(1)}" x2="${W-mR}" y2="${y0.toFixed(1)}" class="ett-zero"/>`;
+    let d='',pen=false;
+    mean.forEach((val,i)=>{ if(val==null){pen=false;return;} d+=(pen?'L':'M')+X(i).toFixed(1)+' '+Y(val).toFixed(1)+' '; pen=true; });
+    if(d) g+=`<path d="${d}" fill="none" stroke="${cssv('--ink')}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    g+=`<text class="ett-ax" x="${mL}" y="${H-5}">${dlabel(weeks[0],'week')}</text>`;
+    g+=`<text class="ett-ax" x="${W-mR}" y="${H-5}" text-anchor="end">${dlabel(weeks[n-1],'week')}</text>`;
+    svg.setAttribute('viewBox',`0 0 ${W} ${H}`); svg.innerHTML=g;
+  }
   function renderChips(v){
     const box=document.getElementById('streamTopics'); if(!box) return;
     const topics=CL.filter(c=>c.id!==-1);
@@ -1394,6 +1441,24 @@ _EMB_SCRIPT = r"""
       el.onclick=()=>{const id=+el.dataset.c; hidden.has(id)?hidden.delete(id):hidden.add(id);
         el.classList.toggle('off'); draw();};              // map legend filters the map only
     });
+    // weekly article counts per topic -> sparkline + momentum (recent weeks vs prior)
+    const _dts=v.points.map(p=>p.d.slice(0,10));
+    const _minD=_dts.reduce((a,b)=>a<b?a:b,_dts[0]||''), _maxD=_dts.reduce((a,b)=>a>b?a:b,_dts[0]||'');
+    const _weeks=_minD?spanKeys(_minD,_maxD,'week'):[]; const _wi={}; _weeks.forEach((k,i)=>_wi[k]=i);
+    const SER={}; CL.forEach(c=>SER[c.id]=_weeks.map(()=>0));
+    v.points.forEach(p=>{const i=_wi[dkey(p.d,'week')]; if(i!=null&&SER[p.c])SER[p.c][i]++;});
+    const spark=(a,color)=>{const n=a.length; if(!n) return '<svg class="emb-spark" viewBox="0 0 58 16"></svg>';
+      const mx=Math.max(1,...a), W=58,H=16; const pts=a.map((c,i)=>`${(n<2?0:i/(n-1)*W).toFixed(1)},${(H-1.5-c/mx*(H-3)).toFixed(1)}`).join(' ');
+      return `<svg class="emb-spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.5"/></svg>`;};
+    const mom=a=>{const n=a.length; if(n<2) return {dir:'flat',pct:0};
+      const w=Math.max(1,Math.min(3,Math.floor(n/2)));
+      const recent=a.slice(n-w).reduce((x,y)=>x+y,0)/w;
+      const pr=a.slice(Math.max(0,n-2*w),n-w), prior=pr.length?pr.reduce((x,y)=>x+y,0)/pr.length:0;
+      if(!prior&&!recent) return {dir:'flat',pct:0};
+      const pct=prior>0?Math.round((recent-prior)/prior*100):100;
+      return {dir:pct>20?'up':pct<-20?'down':'flat', pct};};
+    const momBadge=a=>{const m=mom(a); const ar=m.dir==='up'?'▲':m.dir==='down'?'▼':'→';
+      return `<span class="emb-mom ${m.dir}" title="recent weeks vs the prior weeks">${ar} ${m.pct>0?'+':''}${m.pct}%</span>`;};
     // discovered-topics list: click a topic to expand the articles inside it
     const artsFor = id => v.points.filter(p=>p.c===id)
       .sort((a,b)=> (a.d<b.d?1:a.d>b.d?-1:0))          // most recent first
@@ -1406,7 +1471,7 @@ _EMB_SCRIPT = r"""
       return `<li class="emb-topic-item">`
         +`<div class="emb-topic" data-c="${c.id}"><span class="caret">▸</span>`
         +`<span class="dot" style="background:${COL[c.id]}"></span>`
-        +`<span class="kw">${kw}</span><span class="ct">${c.size} stories</span></div>`
+        +`<span class="kw">${kw}</span>`+spark(SER[c.id]||[],COL[c.id])+momBadge(SER[c.id]||[])+`<span class="ct">${c.size} stories</span></div>`
         +`<ul class="emb-arts" id="arts-${c.id}">${artsFor(c.id)}</ul></li>`;
     }).join('');
     document.querySelectorAll('#embTop .emb-topic').forEach(el=>{
@@ -1415,6 +1480,7 @@ _EMB_SCRIPT = r"""
     });
     renderChips(v); renderStream(v); setupStream();
     renderTone(v);
+    renderToneTrend(v);
     layout(); draw();
   }
   function layout(){
