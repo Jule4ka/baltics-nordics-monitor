@@ -161,7 +161,7 @@ const info = `<span class="stat-info"><button type="button" class="info-btn" ari
   + `</button><span class="info-pop mono" role="tooltip">${popLines}</span></span>`;
 document.getElementById('stats').innerHTML = [
   [D.points.length,'Articles',''], [D.sources,'Sources',''],
-  [D.themes.length,'Themes',''], [`${gDate}${info}`,'Updated','stat-meta']
+  [`${gDate}${info}`,'Updated','stat-meta']
 ].map(s=>`<div class="stat ${s[2]}"><div class="n">${s[0]}</div><div class="l">${s[1]}</div></div>`).join('');
 // click the info icon to pin the tooltip open (hover works on its own; this is for touch)
 document.querySelectorAll('#stats .info-btn').forEach(b=>{
@@ -170,24 +170,34 @@ document.querySelectorAll('#stats .info-btn').forEach(b=>{
 document.addEventListener('click',()=>document.querySelectorAll('#stats .stat-info.open')
   .forEach(el=>el.classList.remove('open')));
 
-// act 3 — keyword frequency bars; click a term to reveal its articles
+// act 3 — most-frequent headline terms as a ranked lollipop chart; click a
+// term to list the articles whose headline uses it (newest first).
 function renderFreq(){
-  const K = D.keywords || [];
+  const host = document.getElementById('freq'); if(!host) return;
+  const K = (D.keywords || []).slice().sort((a,b)=>b.n-a.n);
+  if(!K.length){ host.innerHTML=''; return; }
+  const esc = s => String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
   const maxn = Math.max(...K.map(k=>k.n), 1);
-  document.getElementById('freq').innerHTML = K.map(k=>{
-    const li = k.arts.map(i=>D.points[i]).sort((a,b)=>b.d.localeCompare(a.d))
-      .map(p=>`<li><a href="${p.u}" target="_blank" rel="noopener">${p.h}<span class="src">${p.s} · ${p.d}</span></a></li>`).join('');
-    return `<div class="freq-item"><div class="freq-row" tabindex="0" role="button" aria-expanded="false">`
-      + `<span class="freq-term">${k.term}</span>`
-      + `<div class="freq-track"><div class="freq-fill" style="width:${(k.n/maxn*100).toFixed(1)}%"></div></div>`
-      + `<span class="freq-n mono">${k.n}</span></div>`
-      + `<ul class="freq-arts">${li}</ul></div>`;
+
+  host.innerHTML = K.map(k=>{
+    const pct = (k.n/maxn*100).toFixed(2);
+    const li = k.arts.map(j=>D.points[j]).filter(Boolean).sort((a,b)=>b.d.localeCompare(a.d))
+      .map(p=>`<li><a href="${p.u}" target="_blank" rel="noopener">${esc(p.h)}`
+        + `<span class="src">${esc(p.s)} · ${esc(p.d)}</span></a></li>`).join('');
+    return `<div class="lol-item"><div class="lol-row" tabindex="0" role="button" `
+      + `aria-expanded="false" aria-label="${esc(k.term)}: ${k.n} headlines">`
+      + `<span class="lol-term">${esc(k.term)}</span>`
+      + `<span class="lol-track"><span class="lol-stem" style="width:${pct}%"></span>`
+      + `<span class="lol-dot" style="left:${pct}%"></span></span>`
+      + `<span class="lol-n mono">${k.n}</span></div>`
+      + `<ul class="lol-arts">${li}</ul></div>`;
   }).join('');
-  document.querySelectorAll('#freq .freq-row').forEach(row=>{
+
+  host.querySelectorAll('.lol-row').forEach(row=>{
     const item = row.parentElement;
-    const toggle=()=>{const open=item.classList.toggle('open'); row.setAttribute('aria-expanded', open);};
-    row.onclick=toggle;
-    row.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggle();}};
+    const toggle = ()=>{ const open = item.classList.toggle('open'); row.setAttribute('aria-expanded', open); };
+    row.onclick = toggle;
+    row.onkeydown = e=>{ if(e.key==='Enter'||e.key===' '){ e.preventDefault(); toggle(); } };
   });
 }
 

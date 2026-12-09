@@ -2,14 +2,13 @@
 """
 Semantic-embeddings sections of the Baltics Monitor.
 
-Semantic map built on sentence embeddings, shown next to (not instead of) the
-keyword-bucket themes. It's spliced into the MAIN report after those sections.
-Pass --no-embed to skip it (e.g. a fast local build with no fastembed/umap).
+Semantic map built on sentence embeddings. It's spliced into the MAIN report
+after the other sections. Pass --no-embed to skip it (e.g. a fast local build
+with no fastembed/umap).
 
-This section is INDEPENDENT of the keyword-bucket themes in config.py. Topics
-here are DISCOVERED from the embeddings themselves (HDBSCAN), not the regex
-buckets, and named semantically from each cluster's own most distinctive terms
-(class-based TF-IDF). Colour = discovered cluster, not keyword theme.
+Topics here are DISCOVERED from the embeddings themselves (HDBSCAN) and named
+semantically from each cluster's own most distinctive terms (class-based TF-IDF).
+Colour = discovered cluster.
 
 What it does, for the "content" scope — headline + full article body:
   1. Embed every article into a semantic vector (meaning, not word overlap),
@@ -1106,7 +1105,7 @@ _EMB_SECTION = """
         <span class="hint mono">the clusters above, laid out and listed</span>
       </div>
       <div style="padding:14px 20px 0">
-        <p class="emb-note">Built from scratch from the article <b>embeddings</b> (BGE), <b>not</b> the keyword buckets. HDBSCAN groups the stories into <b>data-driven clusters</b>, each named by the key phrase whose meaning sits closest to the cluster (embedding similarity × distinctiveness). Topics are <b>tracked across days</b>, so a topic keeps the same name and colour build to build. Embeds each story's <b>headline + body</b>; off-topic stories fall out as <i>Other</i>.</p>
+        <p class="emb-note">Built from scratch from the article <b>embeddings</b> (BGE). HDBSCAN groups the stories into <b>data-driven clusters</b>, each named by the key phrase whose meaning sits closest to the cluster (embedding similarity × distinctiveness). Topics are <b>tracked across days</b>, so a topic keeps the same name and colour build to build. Embeds each story's <b>headline + body</b>; off-topic stories fall out as <i>Other</i>.</p>
         <div class="emb-tabs" id="embTabs"></div>
       </div>
       <div class="emb-wrap">
@@ -1487,158 +1486,16 @@ _EMB_SCRIPT = r"""
 """
 
 
-# ── in-browser semantic search (transformers.js) ─────────────────────────────
-# A SMALL embedding model whose transformers.js twin runs client-side, so the static
-# page can do true semantic search with no server. We embed the corpus here with
-# fastembed and ship int8-quantised vectors; the browser embeds only the live query.
-SEARCH_MODEL_PY = "BAAI/bge-small-en-v1.5"       # fastembed id used to embed the corpus
-SEARCH_MODEL_JS = "Xenova/bge-small-en-v1.5"     # transformers.js twin, loaded in-browser
-# BGE retrieval convention: prefix the QUERY (not the passages) with this instruction.
-SEARCH_QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages: "
-
-
-def _build_search_index(df, model=SEARCH_MODEL_PY):
-    """Embed the corpus with the small model and pack it for the browser. Vectors are
-    unit-normalised, int8-quantised (×127) and base64'd to keep the inline payload small
-    (~0.5 KB/article). Returns a JSON-able dict, or None if the embed stack is missing."""
-    import base64
-    urls = df["url"].tolist()
-    texts = (df["headline"].fillna("") + ". " + df["body"].fillna("")).tolist() \
-        if "body" in df.columns else df["headline"].fillna("").tolist()
-    emb = get_embeddings(urls, texts, "search", model)   # (n, dim), unit-norm, cached by URL
-    q = np.clip(np.round(emb * 127.0), -127, 127).astype(np.int8)
-    b64 = base64.b64encode(q.tobytes()).decode("ascii")
-    meta = [{"h": r.headline, "u": r.url, "s": config.SRC_LABEL[r.source],
-             "d": str(r.scrape_date)} for r in df.itertuples()]
-    print(f"[search] packed {emb.shape[0]} vectors × {emb.shape[1]}d int8 ({len(b64)//1024} KB b64)")
-    return {"modelJs": SEARCH_MODEL_JS, "instruction": SEARCH_QUERY_INSTRUCTION,
-            "dim": int(emb.shape[1]), "n": int(emb.shape[0]), "scale": 127.0,
-            "b64": b64, "meta": meta}
-
-
-SEARCH_CSS = """
-/* in-browser semantic search (transformers.js) */
-.sr-wrap{padding:14px 20px 18px;}
-.sr-input{width:100%;box-sizing:border-box;padding:12px 15px;font-size:15px;border:2px solid var(--gold);
-  border-radius:8px;background:var(--panel);color:var(--ink);font-family:inherit;}
-.sr-input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent);}
-.sr-status{min-height:16px;margin:8px 2px 0;font-size:12px;color:var(--muted);}
-.sr-results{list-style:none;margin:10px 0 0;padding:0;max-height:420px;overflow:auto;}
-.sr-results li{padding:9px 0;border-top:1px solid var(--border2);font-size:13.5px;}
-.sr-results li:first-child{border-top:0;}
-.sr-results li.sr-empty{color:var(--faint);border-top:0;}
-.sr-results a{color:var(--ink);text-decoration:none;display:block;}
-.sr-results a:hover{color:var(--accent);}
-.sr-results .src{display:block;font-size:10.5px;letter-spacing:.05em;text-transform:uppercase;
-  color:var(--faint);margin-top:3px;}
-.sr-note{margin:12px 2px 0;font-size:11px;color:var(--faint);line-height:1.45;}
-"""
-
-SEARCH_SECTION = """
-    <p class="section-h"><svg class="sec-sign" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="M13 13 L17.5 17.5"/></svg> Search — find stories by meaning</p>
-    <section class="panel">
-      <div class="panel-h">
-        <h2>Semantic search</h2>
-        <span class="hint mono">ranked by meaning, not keywords · runs in your browser</span>
-      </div>
-      <div class="sr-wrap">
-        <input id="srInput" class="sr-input" type="search" autocomplete="off" spellcheck="false"
-          placeholder="e.g. drone incursions over NATO airspace" aria-label="Semantic search">
-        <div class="sr-status mono" id="srStatus"></div>
-        <ul class="sr-results" id="srResults"></ul>
-        <p class="sr-note">Runs entirely in your browser via <b>transformers.js</b> — your query is embedded with the same <b>BGE</b> family used to build the map and matched against the articles by cosine similarity. The first search downloads a small model (~30&nbsp;MB) from a CDN and caches it; after that it works offline. The rest of the page needs no network at all.</p>
-      </div>
-    </section>
-"""
-
-_SEARCH_SCRIPT = r"""
-(function(){
-  const SD = __SEARCH_DATA__;
-  const box = document.getElementById('srInput');
-  if(!box || !SD || !SD.b64) return;
-  const dim=SD.dim, n=SD.n, scale=SD.scale||127;
-  let I8;                                            // n*dim int8 doc vectors
-  try{
-    const bin=atob(SD.b64); const u8=new Uint8Array(bin.length);
-    for(let i=0;i<bin.length;i++) u8[i]=bin.charCodeAt(i);
-    I8=new Int8Array(u8.buffer);
-  }catch(e){ return; }
-  const status=document.getElementById('srStatus');
-  const out=document.getElementById('srResults');
-  let extractor=null, loading=false;
-
-  async function ensureModel(){
-    if(extractor) return extractor;
-    if(loading) return null;
-    loading=true;
-    status.textContent='Loading the search model (one-time ~30 MB download)…';
-    try{
-      const T = await import('https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2');
-      T.env.allowLocalModels=false; T.env.useBrowserCache=true;
-      extractor = await T.pipeline('feature-extraction', SD.modelJs, {quantized:true});
-      status.textContent=''; return extractor;
-    }catch(e){
-      status.textContent='Search needs a one-time model download and a network connection — it looks unavailable right now.';
-      loading=false; return null;
-    }
-  }
-
-  function render(results){
-    if(!results.length){ out.innerHTML='<li class="sr-empty">No matches.</li>'; return; }
-    out.innerHTML = results.map(r=>
-      `<li><a href="${r.u}" target="_blank" rel="noopener">${r.h}`
-      +`<span class="src">${r.s} · ${r.d} · score ${r.score.toFixed(3)}</span></a></li>`).join('');
-  }
-
-  async function run(){
-    const qtext=box.value.trim();
-    if(qtext.length<2){ out.innerHTML=''; status.textContent=''; return; }
-    const ex=await ensureModel(); if(!ex) return;
-    status.textContent='Searching…';
-    let qv;
-    try{
-      const res=await ex((SD.instruction||'')+qtext,{pooling:'mean',normalize:true});
-      qv=res.data;                                   // Float32Array length dim (unit-norm)
-    }catch(e){ status.textContent='Could not embed the query.'; return; }
-    const scores=new Float32Array(n);
-    for(let i=0;i<n;i++){
-      let dot=0, nrm=0; const base=i*dim;
-      for(let k=0;k<dim;k++){ const dv=I8[base+k]/scale; dot+=qv[k]*dv; nrm+=dv*dv; }
-      scores[i]= nrm>0 ? dot/Math.sqrt(nrm) : 0;      // cosine (docs re-normalised after dequant)
-    }
-    const order=Array.from({length:n},(_,i)=>i).sort((a,b)=>scores[b]-scores[a]).slice(0,12);
-    render(order.map(i=>Object.assign({score:scores[i]}, SD.meta[i])));
-    status.textContent='';
-  }
-
-  let t=null;
-  box.addEventListener('input',()=>{ clearTimeout(t); t=setTimeout(run,300); });
-  box.addEventListener('keydown',e=>{ if(e.key==='Enter'){ clearTimeout(t); run(); } });
-})();
-"""
-
-
 def build_report_fragment(df, model=DEFAULT_MODEL, **_ignored):
     """Return (css, html, script) to splice into the main report. df must carry
-    'body' (from pipeline.fetch_all). Topics are discovered here, independent of
-    the keyword themes, so no theme names are needed. Extra kwargs are accepted
-    and ignored for backward-compatible callers."""
+    'body' (from pipeline.fetch_all). Topics are discovered here from the
+    embeddings, so no theme names are needed. Extra kwargs are accepted and
+    ignored for backward-compatible callers."""
     import json
     payload = {sc: build_view(df, sc, model) for sc in SCOPES}
     data_js = json.dumps(payload, ensure_ascii=False)
     script = _EMB_SCRIPT.replace("__EMB_DATA__", data_js)
     css, html = EMB_CSS, _EMB_SECTION
-    # Optional in-browser semantic search (transformers.js). Never fatal: a failure here
-    # must not cost us the (already-built) topic sections, so it's its own try/except.
-    try:
-        sidx = _build_search_index(df)
-        if sidx:
-            css = css + SEARCH_CSS
-            html = SEARCH_SECTION + html             # search bar first, above discovered topics
-            script = script + "\n" + _SEARCH_SCRIPT.replace(
-                "__SEARCH_DATA__", json.dumps(sidx, ensure_ascii=False))
-    except Exception as e:
-        print(f"[search] in-browser search index skipped ({type(e).__name__}: {e})")
     return css, html, script
 
 

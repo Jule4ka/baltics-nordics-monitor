@@ -8,12 +8,12 @@ This is the number-crunching half (no HTML here — that's render.py):
   filter_themes()  keep only headlines that hit the defence KEYWORDS
   compute_shares() per-country "how much of the news is defence?" for act 1
   fetch_all()      download each matched article's body (8 in parallel)
-  analyse()        keyword-bucket theme tagging + act-3 headline word frequencies
+  analyse()        act-3 headline word-frequency tally (for the lollipop chart)
   build_payload()  pack everything the front-end needs into one JSON-able dict
 
-No ML here: themes are the hand-authored keyword buckets in config.THEMES (regex,
-multi-label), not clustering. Semantic topic DISCOVERY (embeddings -> UMAP ->
-HDBSCAN) lives in embeddings_analysis.py.
+No theme tagging here any more: semantic topic DISCOVERY (embeddings -> UMAP ->
+HDBSCAN) lives in embeddings_analysis.py. This half only filters to the defence
+KEYWORDS, fetches bodies, computes per-country shares and the headline word counts.
 """
 import re
 import os
@@ -28,8 +28,7 @@ from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
 
 from config import (
     FILES, SRC_CODE, SRC_LABEL, SRC_HOME, KEYWORDS, HEADERS, BOILERPLATE,
-    EXTRA_STOP, FREQ_STOP, canon, THEMES, THEME_OTHER, THEME_PATS, THEME_RANK,
-    COLORS_LIGHT, COLORS_DARK, BALTIC_MAP, OUT_DIR,
+    EXTRA_STOP, FREQ_STOP, canon, BALTIC_MAP, OUT_DIR,
 )
 
 # Persisted article-body cache, keyed by URL (committed, like emb_cache). Bodies are
@@ -253,45 +252,10 @@ def fetch_all(urls):
 
 
 def analyse(df):
-    # Article -> theme is pure keyword-bucket matching (config.THEMES regex); no TF-IDF,
-    # SVD or t-SNE. Semantic topic DISCOVERY lives in embeddings_analysis.py. We keep
-    # sklearn's English stopword set only for the act-3 headline word-frequency tally.
+    # Keyword DOCUMENT-FREQUENCY tally for act 3 (the lollipop chart). There is no
+    # theme tagging here any more — semantic topic DISCOVERY lives in
+    # embeddings_analysis.py. We keep sklearn's English stopword set only for the tally.
     stop = list(ENGLISH_STOP_WORDS | EXTRA_STOP)
-
-    # Multi-label: tag each article with EVERY theme its keywords hit (headline x3),
-    # pick the strongest as the colour/primary. No headline hit anywhere -> keep only
-    # the single best body theme; nothing at all -> "Other defence".
-    OTHER_ID = len(THEMES)
-
-    def assign(h, b):
-        hits = [(len(p.findall(h)), len(p.findall(b))) for p in THEME_PATS]
-        members = [i for i, (hh, _) in enumerate(hits) if hh > 0]
-        if not members:
-            body = [i for i, (_, bb) in enumerate(hits) if bb > 0]
-            if body:
-                members = [max(body, key=lambda i: (hits[i][1], THEME_RANK[i], -i))]
-            else:
-                return OTHER_ID, [OTHER_ID]
-        # primary: most headline hits, then body hits, then rank (NATO loses), then order
-        primary = max(members, key=lambda i: (hits[i][0], hits[i][1], THEME_RANK[i], -i))
-        return primary, sorted(members)
-
-    assigned = [assign(h, b) for h, b in
-                zip(df["headline"].fillna(""), df["body"].fillna(""))]
-    df["theme"] = [p for p, _ in assigned]          # primary theme (colour)
-    df["themes"] = [m for _, m in assigned]          # all themes it belongs to
-
-    # Per-theme metadata: MEMBERSHIP count (an article counts under each of its themes).
-    names = [t[0] for t in THEMES] + [THEME_OTHER]
-    members_col = df["themes"].tolist()
-    themes = []
-    for tid in range(len(THEMES) + 1):
-        idx = [i for i, ms in enumerate(members_col) if tid in ms]
-        if not idx:
-            continue
-        themes.append({"id": tid, "label": names[tid], "count": len(idx)})
-        print(f"[theme] {names[tid]} ({len(idx)})")
-    themes.sort(key=lambda t: t["count"], reverse=True)
 
     # Global keyword frequency (act 3): in how many article HEADLINES each merged term
     # appears (titles only, not body), and which articles — so each term lists its stories.
@@ -312,10 +276,10 @@ def analyse(df):
     ranked = sorted(docs_by_term.items(), key=lambda kv: len(kv[1]), reverse=True)[:16]
     keywords = [{"term": term, "n": len(idxs), "arts": idxs} for term, idxs in ranked]
     print("[keywords] " + ", ".join(f"{k['term']}({k['n']})" for k in keywords[:10]))
-    return df, themes, keywords
+    return df, keywords
 
 
-def build_payload(df, themes, keywords, shares):
+def build_payload(df, keywords, shares):
     points = [{
         "h": r.headline, "s": SRC_LABEL[r.source], "d": str(r.scrape_date), "u": r.url,
     } for r in df.itertuples()]
@@ -337,8 +301,7 @@ def build_payload(df, themes, keywords, shares):
         "generated": gen_short,
         "generatedFull": gen_full,
         "sources": len(df["source"].unique()),
-        "themes": themes, "points": points, "keywords": keywords,
-        "colors": COLORS_LIGHT, "colorsDark": COLORS_DARK,
+        "points": points, "keywords": keywords,
         "shares": shares, "map": BALTIC_MAP, "coverage": coverage,
         "homes": {SRC_CODE[s]: SRC_HOME[s] for s in SRC_HOME},
         "edits": find_edits(), "entities": entities,

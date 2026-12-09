@@ -3,14 +3,12 @@
 Configuration & domain vocabulary for the Baltics Monitor.
 
 Everything here is data you might want to tune by hand: which sources to read,
-the defence/geopolitics keyword filter, the theme buckets, and the colour
-palette. No logic runs at import beyond building a couple of compiled regexes.
+the defence/geopolitics keyword filter. No logic runs at import beyond building
+a couple of compiled regexes.
 
   • FILES / SRC_*          — the three source CSVs and how each is labelled
   • BALTIC_MAP             — baked-in country borders for the SVG map
   • KEYWORDS               — the headline filter (an article must hit this to count)
-  • THEMES / THEME_*       — hand-authored keyword buckets (NOT ML clusters)
-  • THEME_COLORS           — the categorical palette (light + dark)
 """
 import re
 
@@ -141,55 +139,3 @@ def canon(w):
     if w.endswith("s") and not w.endswith("ss") and len(w) > 4:
         return w[:-1]                                    # drones -> drone, troops -> troop
     return w
-
-
-# Thematic keyword buckets for the topic map (act 2). NOT clusters: each matched
-# article is tagged with EVERY bucket its keywords hit (headline weighted x3);
-# the strongest match becomes its colour/primary theme, and it also appears under
-# any other bucket it hits (multi-label). Articles matching none fall back to
-# "Other defence". "NATO & defence" is the broad catch-all, so on a scoring tie it
-# yields to a more specific theme (see THEME_RANK / pipeline.analyse()).
-THEMES = [
-    ("Ukraine",            r"ukrain|zelensk|kyiv|kharkiv|donbas|donetsk|kherson|zaporizh|odesa"),
-    ("Russia & Kremlin",   r"russ|kremlin|putin|moscow|wagner|lavrov|medvedev"),
-    ("NATO & defence",     r"nato|defen[cs]e|militar|troop|soldier|brigade|deploy|exercise|weapon|"
-                           r"missile|artillery|himars|atacms|warship|frigate|submarine|\barmy\b|"
-                           r"rearm|conscript|mobilis|mobiliz|readiness|preparedness|resilience|"
-                           r"civil\s+defen[cs]e|shelter|evacuat|naval|navy|\btank|special\s+forces"),
-    ("Drones & airspace",  r"drone|airspace|uav|incursion|airport|warplane|aircraft|\bjet\b"),
-    ("Border & migration", r"border|migrant|refugee|belarus|frontier|\bfence|smuggl|crossing|barbed"),
-    ("Hybrid warfare",
-                           r"sabotag|cyber|espionage|\bspy|hybrid|disinfo|deepfake|misinform|"
-                           r"propaganda|interfer|meddl|cognitive|influence\s+oper|jamming|\bgps\b|"
-                           r"undersea|\bcable|shadow fleet|provocation|coercion|"
-                           r"terror|radicali[sz]|extremis|false.?flag|\bhack|counter.?intelligence|"
-                           r"intelligence\s+service|\bcia\b|\bfsb\b|\bgru\b|\bkgb\b"),
-    ("China & Indo-Pacific",
-                           r"\bchina\b|chinese|beijing|taiwan|xi jinping|indo.?pacific|"
-                           r"south china"),
-]
-THEME_OTHER = "Other defence"
-THEME_PATS = [re.compile(p, re.I) for _, p in THEMES]
-
-# Primary-theme tie-break, index-aligned to THEMES (higher wins on a tie).
-# "NATO & defence" (id 2) is the broad sink, so it loses ties to any specific theme.
-THEME_RANK = [2, 2, 1, 2, 2, 2, 2]
-
-# Categorical palette (validated against dataviz/validate_palette.js), light + dark
-# step per theme id. Identity is carried by the legend + hover tooltip; colour
-# reinforces. A 7-hue scatter cannot clear the all-pairs colour-blind floor by
-# colour alone (it never can past 3 hues), so theme names ride in the tooltip as
-# the secondary channel. Last id = grey "Other". Passes every ADJACENT gate in
-# both modes; worst adjacent CVD ΔE 9.1 light / 8.4 dark.
-THEME_COLORS = [
-    ("#2a78d6", "#3987e5"),  # 0 Ukraine                    blue
-    ("#eb6834", "#d95926"),  # 1 Russia & Kremlin           orange
-    ("#1baf7a", "#199e70"),  # 2 NATO & defence             aqua-green
-    ("#eda100", "#c98500"),  # 3 Drones & airspace          yellow
-    ("#e87ba4", "#d55181"),  # 4 Border & migration         magenta
-    ("#4a3aa7", "#9085e9"),  # 5 Hybrid warfare             violet
-    ("#b02a37", "#d0574f"),  # 6 China & Indo-Pacific       crimson
-    ("#9a8f7c", "#8f836d"),  # 7 Other defence              warm grey
-]
-COLORS_LIGHT = [c[0] for c in THEME_COLORS]
-COLORS_DARK = [c[1] for c in THEME_COLORS]

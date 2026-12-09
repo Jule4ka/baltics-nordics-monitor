@@ -208,29 +208,26 @@ a:focus-visible,.leg:focus-visible{outline:2px solid var(--accent);outline-offse
 .card.open .card-arts{display:block;}
 .card-hint{font-size:11px;color:var(--faint);margin:2px 0 0;}
 .card.open .card-hint{display:none;}
-/* act 3 — keyword frequency bars (click a term to list its articles) */
-.freq{padding:16px 22px 20px;display:flex;flex-direction:column;gap:4px;}
-.freq-row{display:grid;grid-template-columns:120px 1fr 42px;align-items:center;gap:12px;
-  padding:5px 0;cursor:pointer;border-radius:6px;}
-.freq-row:hover .freq-term{color:var(--accent);}
-.freq-row:hover .freq-fill{filter:brightness(1.06);}
-.freq-row:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
-.freq-term{font-size:13px;color:var(--ink);text-align:right;font-weight:500;
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-.freq-track{height:14px;background:var(--border2);border-radius:4px;overflow:hidden;}
-.freq-fill{height:100%;background:var(--accent);border-radius:4px;min-width:3px;
-  transition:width .5s cubic-bezier(.2,.7,.2,1);}
-.freq-n{font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums;text-align:left;}
-.freq-arts{display:none;list-style:none;margin:2px 0 8px;padding:2px 12px 2px 132px;
-  max-height:360px;overflow-y:auto;}
-.freq-item.open .freq-arts{display:block;}
-.freq-arts li{padding:7px 0;border-top:1px solid var(--border2);font-size:13px;}
-.freq-arts li:first-child{border-top:0;}
-.freq-arts a{color:var(--ink);text-decoration:none;display:block;}
-.freq-arts a:hover{color:var(--accent);}
-.freq-arts .src{display:block;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;
-  color:var(--faint);margin-top:2px;}
-@media (max-width:560px){.freq-arts{padding-left:0;}}
+/* act 3 — most-frequent headline terms as a lollipop chart (click a term for its articles) */
+.freq{padding:16px 22px 20px;display:flex;flex-direction:column;gap:2px;}
+.lol-row{display:grid;grid-template-columns:116px 1fr 44px;align-items:center;gap:14px;padding:7px 0;cursor:pointer;border-radius:6px;}
+.lol-row:hover .lol-term{color:var(--accent);}
+.lol-row:hover .lol-dot{transform:translate(-50%,-50%) scale(1.18);}
+.lol-row:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
+.lol-term{font-size:13px;color:var(--ink);text-align:right;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.lol-track{position:relative;height:14px;margin-right:6px;}
+.lol-track::before{content:"";position:absolute;left:0;top:50%;width:100%;height:1px;background:var(--border2);transform:translateY(-50%);}
+.lol-stem{position:absolute;left:0;top:50%;height:2px;background:var(--accent);border-radius:2px;transform:translateY(-50%);transition:width .5s cubic-bezier(.2,.7,.2,1);}
+.lol-dot{position:absolute;top:50%;width:11px;height:11px;border-radius:50%;background:var(--accent);transform:translate(-50%,-50%);box-shadow:0 1px 2px rgba(40,20,10,.25);transition:transform .15s ease,left .5s cubic-bezier(.2,.7,.2,1);}
+.lol-n{font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums;text-align:left;}
+.lol-arts{display:none;list-style:none;margin:2px 0 8px;padding:2px 12px 2px 130px;max-height:360px;overflow-y:auto;}
+.lol-item.open .lol-arts{display:block;}
+.lol-arts li{padding:7px 0;border-top:1px solid var(--border2);font-size:13px;}
+.lol-arts li:first-child{border-top:0;}
+.lol-arts a{color:var(--ink);text-decoration:none;display:block;}
+.lol-arts a:hover{color:var(--accent);}
+.lol-arts .src{display:block;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--faint);margin-top:2px;}
+@media (max-width:560px){.lol-arts{padding-left:0;}.lol-row{grid-template-columns:92px 1fr 38px;gap:10px;}}
 
 /* named entities — people / organizations / places, three columns; click to expand */
 .ent-groups{display:grid;grid-template-columns:repeat(3,1fr);gap:22px;padding:16px 22px 20px;}
