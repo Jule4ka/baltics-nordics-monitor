@@ -11,14 +11,14 @@ in the data:
     <script> embed js </script>
 
 The embeddings sections (semantic map with HDBSCAN-discovered topics + anomalies)
-are now part of the MAIN page, sitting AFTER the original keyword-bucket sections —
+are now part of the MAIN page, sitting AFTER the other sections —
 not a separate file. If the embedding stack isn't installed (fastembed / umap),
 we log a note and fall back to the TF-IDF-only page so a build never hard-fails.
 """
 import os
 import json
 
-from config import OUT_DIR, THEMES, THEME_OTHER
+from config import OUT_DIR
 from assets import CSS, BODY, SCRIPT
 from pipeline import build_payload
 
@@ -47,8 +47,8 @@ def _embed_fragment(df, embed_model):
         return None, None, None
 
 
-def render(df, themes, keywords, shares, embed=True, embed_model=None):
-    payload = build_payload(df, themes, keywords, shares)
+def render(df, keywords, shares, embed=True, embed_model=None):
+    payload = build_payload(df, keywords, shares)
     data_js = json.dumps(payload, ensure_ascii=False)
     script = SCRIPT.replace("__DATA__", data_js)
 

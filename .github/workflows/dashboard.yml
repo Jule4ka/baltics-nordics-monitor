@@ -36,15 +36,22 @@ jobs:
       # Python) can't sink the daily publish — render.py then builds a TF-IDF-only page.
       continue-on-error: true
       run: pip install fastembed umap-learn
-    - name: Install BERTopic (optional — clustering falls back to built-in HDBSCAN if this fails)
-      # BERTopic becomes the topic-clustering engine in embeddings_analysis._cluster when
-      # importable; otherwise the identical hand-rolled UMAP->HDBSCAN runs instead. It pulls a
-      # heavier stack (hdbscan + sentence-transformers/torch) than the ONNX fastembed path — we
-      # still embed via fastembed and pass precomputed vectors, so torch isn't used at runtime,
-      # but it IS downloaded here. continue-on-error so a wheel gap can't sink the publish; set
-      # BALTICS_NO_BERTOPIC=1 on the build step (or drop this step) to force the light path.
+    - name: Install relevance-filter deps (zero-shot NLI; optional — falls back to regex)
+      # The default --filter nli runs a small ONNX NLI model (config.NLI_REPO) on
+      # tokenizers + onnxruntime + huggingface_hub (the same stack fastembed uses, no torch)
+      # to decide which articles are about geopolitics/security/defence. These normally arrive
+      # with fastembed above; listed explicitly so the filter still works if that step failed.
+      # continue-on-error + a regex fallback in topic_analysis.py mean a wheel gap just reverts
+      # to the KEYWORDS filter, never a failed build.
+      # (BERTopic is deliberately NOT installed — CI uses the same light sklearn-HDBSCAN path
+      # as local; the build step forces it with BALTICS_NO_BERTOPIC=1.)
       continue-on-error: true
-      run: pip install bertopic
+      run: pip install tokenizers onnxruntime huggingface_hub
+    - name: Cache the NLI model (download the ~180 MB model once, then reuse it)
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/huggingface
+        key: hf-nli-${{ runner.os }}-xenova-nli-deberta-v3-base-80a99030
     - name: Install NER extra (optional — page omits the entities section if this fails)
       # spaCy + small English model power the "The players" people/orgs/places section.
       # continue-on-error + graceful fallback in ner.py mean a wheel/model gap just drops
@@ -65,6 +72,7 @@ jobs:
       # without it the build still succeeds with the offline keyword labels.
       env:
         ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        BALTICS_NO_BERTOPIC: '1'   # stay on the light sklearn-HDBSCAN path (BERTopic not installed)
       run: python topic_analysis.py
     - name: Commit and push the rebuilt dashboard
       run: |-

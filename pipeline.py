@@ -8,12 +8,12 @@ This is the number-crunching half (no HTML here — that's render.py):
   filter_themes()  keep only headlines that hit the defence KEYWORDS
   compute_shares() per-country "how much of the news is defence?" for act 1
   fetch_all()      download each matched article's body (8 in parallel)
-  analyse()        keyword-bucket theme tagging + act-3 headline word frequencies
+  analyse()        act-3 headline word-frequency tally (for the lollipop chart)
   build_payload()  pack everything the front-end needs into one JSON-able dict
 
-No ML here: themes are the hand-authored keyword buckets in config.THEMES (regex,
-multi-label), not clustering. Semantic topic DISCOVERY (embeddings -> UMAP ->
-HDBSCAN) lives in embeddings_analysis.py.
+No theme tagging here any more: semantic topic DISCOVERY (embeddings -> UMAP ->
+HDBSCAN) lives in embeddings_analysis.py. This half only filters to the defence
+KEYWORDS, fetches bodies, computes per-country shares and the headline word counts.
 """
 import re
 import os
@@ -28,8 +28,7 @@ from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
 
 from config import (
     FILES, SRC_CODE, SRC_LABEL, SRC_HOME, KEYWORDS, HEADERS, BOILERPLATE,
-    EXTRA_STOP, FREQ_STOP, canon, THEMES, THEME_OTHER, THEME_PATS, THEME_RANK,
-    COLORS_LIGHT, COLORS_DARK, BALTIC_MAP, OUT_DIR,
+    EXTRA_STOP, FREQ_STOP, canon, BALTIC_MAP, OUT_DIR,
 )
 
 # Persisted article-body cache, keyed by URL (committed, like emb_cache). Bodies are
@@ -65,6 +64,27 @@ def fix_mojibake(s):
     return s
 
 
+def _canon_url(u):
+    """Canonical article key for dedup. Each source carries a stable numeric id that
+    survives slug/date edits (ERR news.err.ee/<id>/…, LRT lrt.lt/…/19/<id>/…,
+    LSM eng.lsm.lv/…/<date>-slug.a<id>/); a story re-slugged in place keeps that id but
+    gets a new URL string. Key on host + id so those collapse to one row. Falls back to
+    the path-normalised URL when no id is found, so nothing merges by accident."""
+    if not isinstance(u, str):
+        return u
+    u = u.split("?")[0].split("#")[0].strip().rstrip("/")
+    m = re.match(r"https?://([^/]+)(/.*)?$", u)
+    host = (m.group(1).lower().replace("www.", "") if m else u)
+    path = (m.group(2) or "") if m else ""
+    lsm = re.search(r"\.a(\d+)", path)              # LSM: trailing .a<id>
+    if lsm:
+        idv = "a" + lsm.group(1)
+    else:
+        nums = re.findall(r"\d{6,}", path)          # ERR/LRT: the long numeric id
+        idv = max(nums, key=len) if nums else None
+    return host + "/" + idv if idv else (host + path)
+
+
 def load_data():
     frames = []
     for src, path in FILES.items():
@@ -73,10 +93,13 @@ def load_data():
         d["headline"] = d["headline"].map(fix_mojibake).str.replace("�", " ", regex=False).str.strip()
         frames.append(d[["url", "headline", "scrape_date", "source"]])
     df = pd.concat(frames, ignore_index=True)
-    # Dedupe on URL only: this drops exact repeats but KEEPS re-slugged copies of a
-    # story whose headline ERR edited (same numeric id, new slug) — those edits are
-    # editorially interesting and we want to see them as distinct rows.
-    df = df.dropna(subset=["url", "headline"]).drop_duplicates("url").reset_index(drop=True)
+    df = df.dropna(subset=["url", "headline"])
+    # Dedupe on a canonical article id, not the raw URL: ERR (and the others) sometimes
+    # re-slug a story in place (e.g. "2-years" → "two-years"), giving the same article two
+    # URL strings. Keying on the stable numeric id collapses those to one row, keeping the
+    # first-seen copy. (We used to keep them apart for the revised-headlines view, since
+    # removed.)
+    df = df.loc[~df["url"].map(_canon_url).duplicated()].reset_index(drop=True)
     return df
 
 
@@ -97,68 +120,6 @@ def _now_ams():
     except Exception:
         s = now.strftime("%Y-%m-%d %H:%M UTC")
         return s, now.strftime("%Y-%m-%d %H:%M:%S UTC")
-
-
-def _fmt_ams(dt_str):
-    """A UTC 'YYYY-MM-DD_HH.MM.SS' scrape stamp -> 'DD Mon HH:MM' in Amsterdam time
-    (DST-aware). Scrapes run in CI on a UTC clock, so the raw stamp is UTC; the
-    'Amsterdam time' label lives in the section caption. Falls back to the date."""
-    try:
-        from zoneinfo import ZoneInfo
-        dt = datetime.datetime.strptime(str(dt_str), "%Y-%m-%d_%H.%M.%S")
-        dt = dt.replace(tzinfo=datetime.timezone.utc)
-        return dt.astimezone(ZoneInfo("Europe/Amsterdam")).strftime("%d %b %H:%M")
-    except Exception:
-        return str(dt_str)[:10]
-
-
-def find_edits():
-    """Same story, changed headline. ERR re-slugs a URL when it edits a headline
-    while keeping the numeric article id (news.err.ee/<id>/<slug>); load_data
-    dedupes by URL, so BOTH versions survive as distinct rows. Group by that id,
-    keep articles seen under >1 distinct headline, and return them newest-change-
-    first, each with its ordered headline versions and when each was first captured.
-    Only DEFENCE/geopolitics stories are reported (an id counts if ANY of its headline
-    versions hits KEYWORDS) — headline edits on unrelated news aren't interesting here.
-    (Only ERR exposes a stable per-article id, so only ERR edits are detected.)"""
-    frames = []
-    for src, path in FILES.items():
-        try:
-            d = pd.read_csv(path, encoding="utf-8")
-        except Exception:
-            continue
-        d["source"] = src
-        d["headline"] = d["headline"].map(fix_mojibake).str.replace("�", " ", regex=False).str.strip()
-        d["aid"] = d["url"].str.extract(r"news\.err\.ee/(\d+)")[0] if src == "err_ee" else None
-        frames.append(d)
-    if not frames:
-        return []
-    df = pd.concat(frames, ignore_index=True).dropna(subset=["aid", "url", "headline"])
-    when = "scrape_datetime" if "scrape_datetime" in df.columns else "scrape_date"
-    df = df.sort_values(when).drop_duplicates("url")          # first-seen row per URL
-    # keep only ids that are defence-related in at least one of their headline versions
-    matched = df["headline"].str.contains(KEYWORDS, case=False, na=False, regex=True)
-    defence_ids = set(df.loc[matched, "aid"])
-    edits = []
-    for aid, g in df.groupby("aid"):
-        if aid not in defence_ids:                            # skip non-defence stories
-            continue
-        g = g.sort_values(when)
-        versions, seen, last_raw = [], set(), ""
-        for r in g.itertuples():
-            if r.headline in seen:
-                continue
-            seen.add(r.headline)
-            last_raw = str(getattr(r, when))                  # raw UTC stamp, sortable
-            versions.append({"h": r.headline, "u": r.url, "d": str(r.scrape_date),
-                             "t": _fmt_ams(getattr(r, when))})   # 'DD Mon HH:MM' Amsterdam
-        if len(versions) < 2:                                 # unchanged -> not an edit
-            continue
-        edits.append({"id": str(aid), "source": SRC_LABEL.get(g.iloc[0]["source"], ""),
-                      "n": len(versions), "versions": versions, "last": last_raw})
-    edits.sort(key=lambda e: e["last"], reverse=True)         # newest change first (raw UTC)
-    print(f"[edits] {len(edits)} article(s) had their headline revised after publishing")
-    return edits
 
 
 def filter_themes(df):
@@ -253,45 +214,10 @@ def fetch_all(urls):
 
 
 def analyse(df):
-    # Article -> theme is pure keyword-bucket matching (config.THEMES regex); no TF-IDF,
-    # SVD or t-SNE. Semantic topic DISCOVERY lives in embeddings_analysis.py. We keep
-    # sklearn's English stopword set only for the act-3 headline word-frequency tally.
+    # Keyword DOCUMENT-FREQUENCY tally for act 3 (the lollipop chart). There is no
+    # theme tagging here any more — semantic topic DISCOVERY lives in
+    # embeddings_analysis.py. We keep sklearn's English stopword set only for the tally.
     stop = list(ENGLISH_STOP_WORDS | EXTRA_STOP)
-
-    # Multi-label: tag each article with EVERY theme its keywords hit (headline x3),
-    # pick the strongest as the colour/primary. No headline hit anywhere -> keep only
-    # the single best body theme; nothing at all -> "Other defence".
-    OTHER_ID = len(THEMES)
-
-    def assign(h, b):
-        hits = [(len(p.findall(h)), len(p.findall(b))) for p in THEME_PATS]
-        members = [i for i, (hh, _) in enumerate(hits) if hh > 0]
-        if not members:
-            body = [i for i, (_, bb) in enumerate(hits) if bb > 0]
-            if body:
-                members = [max(body, key=lambda i: (hits[i][1], THEME_RANK[i], -i))]
-            else:
-                return OTHER_ID, [OTHER_ID]
-        # primary: most headline hits, then body hits, then rank (NATO loses), then order
-        primary = max(members, key=lambda i: (hits[i][0], hits[i][1], THEME_RANK[i], -i))
-        return primary, sorted(members)
-
-    assigned = [assign(h, b) for h, b in
-                zip(df["headline"].fillna(""), df["body"].fillna(""))]
-    df["theme"] = [p for p, _ in assigned]          # primary theme (colour)
-    df["themes"] = [m for _, m in assigned]          # all themes it belongs to
-
-    # Per-theme metadata: MEMBERSHIP count (an article counts under each of its themes).
-    names = [t[0] for t in THEMES] + [THEME_OTHER]
-    members_col = df["themes"].tolist()
-    themes = []
-    for tid in range(len(THEMES) + 1):
-        idx = [i for i, ms in enumerate(members_col) if tid in ms]
-        if not idx:
-            continue
-        themes.append({"id": tid, "label": names[tid], "count": len(idx)})
-        print(f"[theme] {names[tid]} ({len(idx)})")
-    themes.sort(key=lambda t: t["count"], reverse=True)
 
     # Global keyword frequency (act 3): in how many article HEADLINES each merged term
     # appears (titles only, not body), and which articles — so each term lists its stories.
@@ -312,10 +238,10 @@ def analyse(df):
     ranked = sorted(docs_by_term.items(), key=lambda kv: len(kv[1]), reverse=True)[:16]
     keywords = [{"term": term, "n": len(idxs), "arts": idxs} for term, idxs in ranked]
     print("[keywords] " + ", ".join(f"{k['term']}({k['n']})" for k in keywords[:10]))
-    return df, themes, keywords
+    return df, keywords
 
 
-def build_payload(df, themes, keywords, shares):
+def build_payload(df, keywords, shares):
     points = [{
         "h": r.headline, "s": SRC_LABEL[r.source], "d": str(r.scrape_date), "u": r.url,
     } for r in df.itertuples()]
@@ -337,9 +263,8 @@ def build_payload(df, themes, keywords, shares):
         "generated": gen_short,
         "generatedFull": gen_full,
         "sources": len(df["source"].unique()),
-        "themes": themes, "points": points, "keywords": keywords,
-        "colors": COLORS_LIGHT, "colorsDark": COLORS_DARK,
+        "points": points, "keywords": keywords,
         "shares": shares, "map": BALTIC_MAP, "coverage": coverage,
         "homes": {SRC_CODE[s]: SRC_HOME[s] for s in SRC_HOME},
-        "edits": find_edits(), "entities": entities,
+        "entities": entities,
     }

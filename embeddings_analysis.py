@@ -2,14 +2,13 @@
 """
 Semantic-embeddings sections of the Baltics Monitor.
 
-Semantic map built on sentence embeddings, shown next to (not instead of) the
-keyword-bucket themes. It's spliced into the MAIN report after those sections.
-Pass --no-embed to skip it (e.g. a fast local build with no fastembed/umap).
+Semantic map built on sentence embeddings. It's spliced into the MAIN report
+after the other sections. Pass --no-embed to skip it (e.g. a fast local build
+with no fastembed/umap).
 
-This section is INDEPENDENT of the keyword-bucket themes in config.py. Topics
-here are DISCOVERED from the embeddings themselves (HDBSCAN), not the regex
-buckets, and named semantically from each cluster's own most distinctive terms
-(class-based TF-IDF). Colour = discovered cluster, not keyword theme.
+Topics here are DISCOVERED from the embeddings themselves (HDBSCAN) and named
+semantically from each cluster's own most distinctive terms (class-based TF-IDF).
+Colour = discovered cluster.
 
 What it does, for the "content" scope — headline + full article body:
   1. Embed every article into a semantic vector (meaning, not word overlap),
@@ -21,8 +20,6 @@ What it does, for the "content" scope — headline + full article body:
      genuinely off-topic stories fall out as "Other" noise).
   4. c-TF-IDF per cluster -> the terms most distinctive to that cluster, used as
      its semantic label/keywords. Points are coloured by cluster.
-  5. Cosine nearest-neighbours per article -> anomalies: the most ISOLATED
-     stories (far from everything else).
 
 Model: configurable. Default is a runnable, CI-light BGE base via fastembed
 (ONNX, no torch). BAAI/bge-large-en-v1.5 (the workshop's recommended, higher
@@ -114,14 +111,6 @@ def _umap(emb, n_components, min_dist):
                 metric="cosine", random_state=42).fit_transform(emb)
 
 
-def _neighbors(emb, k=5):
-    """Cosine nearest neighbours (emb is unit-normalised, so dot == cosine)."""
-    sim = emb @ emb.T
-    np.fill_diagonal(sim, -1.0)
-    idx = np.argsort(-sim, axis=1)[:, :k]
-    iso = 1.0 - sim.max(axis=1)                        # isolation: far from everything
-    return idx, iso
-
 
 # ── hybrid defence filter: regex ∪ semantic (embedding) net ──────────────────
 def semantic_defence_scores(df_all, model=DEFAULT_MODEL):
@@ -172,6 +161,107 @@ def hybrid_filter(df_all, model=DEFAULT_MODEL, pctl=None, floor=None, show=12):
         for i in order:
             print(f"         {sims[int(i)]:.3f}  {heads[int(i)][:88]}")
     return df_all[final].reset_index(drop=True)
+
+
+# ── relevance filter: zero-shot NLI (ONNX, no torch) ─────────────────────────
+# Keep a headline if an NLI model entails config.NLI_HYPOTHESIS (that it is about
+# geopolitics/security/defence). Purpose-built for "is this text about X?", so it
+# replaces the brittle KEYWORDS stem list for recall. Runs on the same tokenizers +
+# onnxruntime stack as the embeddings (no transformers/torch); model + per-article
+# score are downloaded and cached once. config.NLI_* holds the model/hypothesis/bar.
+_NLI = {}   # lazy singleton: tok / sess / entailment+contradiction indices / input names
+
+
+def _nli_engine():
+    if _NLI:
+        return _NLI
+    import json
+    from huggingface_hub import hf_hub_download
+    from tokenizers import Tokenizer
+    import onnxruntime as ort
+    repo = config.NLI_REPO
+    rev = getattr(config, "NLI_REVISION", None)   # pin an exact commit for reproducibility
+    cfg = json.load(open(hf_hub_download(repo, "config.json", revision=rev), encoding="utf-8"))
+    id2label = {int(k): str(v).lower() for k, v in cfg["id2label"].items()}
+    tok = Tokenizer.from_file(hf_hub_download(repo, "tokenizer.json", revision=rev))
+    tok.enable_truncation(max_length=256)
+    pad = tok.token_to_id("[PAD]")
+    tok.enable_padding(pad_id=pad if pad is not None else 0, pad_token="[PAD]")
+    sess = ort.InferenceSession(hf_hub_download(repo, config.NLI_FILE, revision=rev),
+                                providers=["CPUExecutionProvider"])
+    _NLI.update(
+        tok=tok, sess=sess,
+        ent=next(i for i, l in id2label.items() if "entail" in l),
+        con=next(i for i, l in id2label.items() if "contra" in l),
+        names={i.name for i in sess.get_inputs()})
+    return _NLI
+
+
+def _nli_prob(headlines, batch=32):
+    """P(relevant) per headline: softmax over {entailment, contradiction} of the
+    NLI logits for (headline, config.NLI_HYPOTHESIS). Batched ONNX inference."""
+    eng = _nli_engine()
+    tok, sess, ent, con, names = eng["tok"], eng["sess"], eng["ent"], eng["con"], eng["names"]
+    hyp = config.NLI_HYPOTHESIS
+    out = np.empty(len(headlines), dtype=np.float32)
+    for s in range(0, len(headlines), batch):
+        encs = tok.encode_batch([(h or "", hyp) for h in headlines[s:s + batch]])
+        feed = {"input_ids": np.array([e.ids for e in encs], dtype=np.int64),
+                "attention_mask": np.array([e.attention_mask for e in encs], dtype=np.int64)}
+        if "token_type_ids" in names:
+            feed["token_type_ids"] = np.array([e.type_ids for e in encs], dtype=np.int64)
+        logits = sess.run(None, feed)[0][:, [con, ent]]
+        logits = logits - logits.max(axis=1, keepdims=True)
+        p = np.exp(logits)
+        out[s:s + batch] = (p[:, 1] / p.sum(axis=1))
+    return out
+
+
+def nli_relevance(df_all):
+    """Per-article P(relevant), aligned to df_all rows, cached by URL so each run only
+    scores NEW headlines (incremental, like the embeddings). Raises on model failure."""
+    import json
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    path = os.path.join(CACHE_DIR, f"nli__{_slug(config.NLI_REPO)}.json")
+    cache = {}
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                cache = json.load(f)
+        except Exception:
+            cache = {}
+    urls = df_all["url"].astype(str).tolist()
+    heads = df_all["headline"].fillna("").astype(str).tolist()
+    todo = [(u, h) for u, h in zip(urls, heads) if u not in cache]
+    if todo:
+        scores = _nli_prob([h for _, h in todo])
+        for (u, _), sc in zip(todo, scores):
+            cache[u] = round(float(sc), 4)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+        print(f"[filter] nli: scored {len(todo)} new headline(s) ({len(cache)} cached total)")
+    return np.array([cache[u] for u in urls], dtype=np.float32)
+
+
+def nli_filter(df_all, threshold=None, show=12):
+    """Keep articles whose headline the NLI model judges relevant to geopolitics/
+    security/defence (P >= config.NLI_THRESHOLD). Raises on model failure so the caller
+    can fall back to the regex filter."""
+    thr = config.NLI_THRESHOLD if threshold is None else threshold
+    sims = nli_relevance(df_all)
+    mask = sims >= thr
+    print(f"[filter] nli: {int(mask.sum())}/{len(df_all)} relevant "
+          f"(P>={thr:.2f} of being about geopolitics/security/defence, model={config.NLI_REPO})")
+    if show:
+        heads = df_all["headline"].fillna("").astype(str).to_numpy()
+        border = np.where((sims >= thr - 0.15) & (sims < thr + 0.15))[0]
+        order = border[np.argsort(-sims[border])][:show]
+        if len(order):
+            print("[filter] borderline headlines (eyeball the cutoff):")
+            for i in order:
+                safe = heads[i][:80].encode("ascii", "replace").decode("ascii")  # cp1252 console safe
+                print(f"         {sims[i]:.3f} {'IN ' if sims[i] >= thr else 'OUT'} {safe}")
+    return df_all[mask].reset_index(drop=True)
 
 
 # ── escalation tone (embedding-anchored, no extra model) ─────────────────────
@@ -852,7 +942,6 @@ def build_view(df, scope, model):
 
     emb = get_embeddings(urls, texts, scope, model)
     xy = _umap(emb, n_components=2, min_dist=0.1)      # 2-D layout for the map
-    _nn, iso = _neighbors(emb, 5)
     raw = _cluster(emb, texts)                         # BERTopic/HDBSCAN labels (-1 = noise)
     raw = _reduce_noise(emb, raw)                      # fold border points out of noise
     # Up to 4 candidate terms per cluster, ranked KeyBERT-style — each phrase embedded with
@@ -953,7 +1042,7 @@ def build_view(df, scope, model):
         pts.append({
             "x": round(float(xy[i, 0]), 3), "y": round(float(xy[i, 1]), 3),
             "h": r.headline, "s": config.SRC_LABEL[r.source], "d": str(r.scrape_date),
-            "u": r.url, "c": cid, "iso": round(float(iso[i]), 3),
+            "u": r.url, "c": cid,
             "to": round(float(tone[i]), 3),
         })
     return {"scope": scope, "model": model, "points": pts, "clusters": clusters,
@@ -983,16 +1072,23 @@ EMB_CSS = """
   background:var(--ink);color:var(--bg);padding:8px 11px;border-radius:8px;max-width:300px;
   font-size:12.5px;line-height:1.4;box-shadow:0 6px 20px rgba(0,0,0,.3);}
 .emb-tip b{display:block;margin-bottom:3px;}.emb-tip .m{opacity:.72;font-size:11px;}
-.emb-anom{padding:14px 20px 18px;}
-.emb-anom h4{margin:0 0 8px;font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent);}
-.emb-anom ul{list-style:none;margin:0 0 14px;padding:0;max-height:320px;overflow:auto;}
-.emb-anom li{padding:7px 0;border-top:1px solid var(--border2);font-size:13px;}
-.emb-anom li:first-child{border-top:0;}
-.emb-anom a{color:var(--ink);text-decoration:none;display:block;}.emb-anom a:hover{color:var(--accent);}
-.emb-anom .src{display:block;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;
+.emb-toplist{padding:14px 20px 18px;}
+.emb-toplist ul{list-style:none;margin:0 0 14px;padding:0;max-height:320px;overflow:auto;}
+.emb-toplist li{padding:7px 0;border-top:1px solid var(--border2);font-size:13px;}
+.emb-toplist li:first-child{border-top:0;}
+.emb-toplist a{color:var(--ink);text-decoration:none;display:block;}.emb-toplist a:hover{color:var(--accent);}
+.emb-toplist .src{display:block;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;
   color:var(--faint);margin-top:2px;}
-.emb-badge{display:inline-block;font-size:10px;padding:1px 6px;border-radius:3px;margin-right:6px;
-  background:var(--accent);color:var(--bg);letter-spacing:.04em;}
+.emb-topic .kw{flex:1;min-width:0;}
+.emb-spark{width:58px;height:16px;flex:0 0 auto;align-self:center;opacity:.85;}
+.emb-mom{flex:0 0 auto;align-self:center;font-size:11px;font-variant-numeric:tabular-nums;min-width:50px;text-align:right;}
+.emb-mom.up{color:var(--accent);} .emb-mom.down{color:var(--indigo);} .emb-mom.flat{color:var(--faint);}
+.emb-tonetime{padding:10px 20px 6px;}
+.emb-tonetime h4{margin:0 0 6px;font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent);}
+.ett-svg{display:block;width:100%;height:150px;overflow:visible;}
+.ett-axis{display:flex;justify-content:space-between;margin-top:5px;font-size:11px;
+  color:var(--faint);font-variant-numeric:tabular-nums;letter-spacing:.02em;}
+.ett-zero{stroke:var(--border2);stroke-width:1;stroke-dasharray:3 3;}
 .emb-topic-item{border-top:1px solid var(--border2);}
 .emb-topic-item:first-child{border-top:0;}
 .emb-topic{display:flex;align-items:baseline;gap:9px;padding:8px 0;cursor:pointer;}
@@ -1099,14 +1195,14 @@ EMB_CSS = """
 """
 
 _EMB_SECTION = """
-    <p class="section-h"><svg class="sec-sign" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="7" r="2.2"/><circle cx="14" cy="6" r="2.2"/><circle cx="10" cy="14" r="2.2"/><path d="M7.8 8.2 12 12M12.2 7.2 11 12"/></svg> Discovered topics — clusters found by meaning</p>
-    <section class="panel">
+    <p class="section-h hue-plum"><svg class="sec-sign" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="7" r="2.2"/><circle cx="14" cy="6" r="2.2"/><circle cx="10" cy="14" r="2.2"/><path d="M7.8 8.2 12 12M12.2 7.2 11 12"/></svg> Discovered topics — clusters found by meaning</p>
+    <section class="panel hue-plum">
       <div class="panel-h">
-        <h2>Topic map &amp; anomalies</h2>
+        <h2>Topic map</h2>
         <span class="hint mono">the clusters above, laid out and listed</span>
       </div>
       <div style="padding:14px 20px 0">
-        <p class="emb-note">Built from scratch from the article <b>embeddings</b> (BGE), <b>not</b> the keyword buckets. HDBSCAN groups the stories into <b>data-driven clusters</b>, each named by the key phrase whose meaning sits closest to the cluster (embedding similarity × distinctiveness). Topics are <b>tracked across days</b>, so a topic keeps the same name and colour build to build. Embeds each story's <b>headline + body</b>; off-topic stories fall out as <i>Other</i>.</p>
+        <p class="emb-note">Built from scratch from the article <b>embeddings</b> (BGE). HDBSCAN groups the stories into <b>data-driven clusters</b>, each named by the key phrase whose meaning sits closest to the cluster (embedding similarity × distinctiveness). Topics are <b>tracked across days</b>, so a topic keeps the same name and colour build to build. Embeds each story's <b>headline + body</b>; off-topic stories fall out as <i>Other</i>.</p>
         <div class="emb-tabs" id="embTabs"></div>
       </div>
       <div class="emb-wrap">
@@ -1143,10 +1239,14 @@ _EMB_SECTION = """
         <div class="emb-tip" id="toneTip"></div>
         <div class="tone-arts" id="toneArts"></div>
       </div>
-      <div class="emb-anom">
+      <div class="emb-tonetime">
+        <h4>Is coverage heating up?</h4>
+        <p class="tone-sub">Weekly mean escalation tone across <b>all</b> coverage, relative to the corpus norm (the dashed line). Above = a more escalatory week, below = more de-escalatory; the faint bars show how many articles landed that week (so a spike on thin weeks reads as noise).</p>
+        <svg class="ett-svg" id="toneTime" preserveAspectRatio="none" role="img" aria-label="Weekly mean escalation tone across all coverage"></svg>
+        <div class="ett-axis"><span id="ettD0"></span><span id="ettD1"></span></div>
+      </div>
+      <div class="emb-toplist">
         <ul id="embTop"></ul>
-        <h4 id="embAnomH">Anomalies — the most isolated stories</h4>
-        <ul id="embAnom"></ul>
       </div>
     </section>
 """
@@ -1156,7 +1256,6 @@ _EMB_SCRIPT = r"""
   const EV = __EMB_DATA__;                       // {content:{points,clusters,...}}
   const scopes = Object.keys(EV).filter(k=>EV[k] && EV[k].points);
   if(!scopes.length) return;
-  const ANOM_N = 20;                             // how many most-isolated stories to list
   const isDark=()=>{const t=document.documentElement.getAttribute('data-theme');
     return t==='dark'||(t!=='light'&&matchMedia('(prefers-color-scheme:dark)').matches);};
   let cur = scopes[0];
@@ -1315,6 +1414,46 @@ _EMB_SCRIPT = r"""
     });
   }
   // dedicated topic selector for the river (chips); toggling re-renders the stream
+  function renderToneTrend(v){
+    const svg=document.getElementById('toneTime'); if(!svg) return;
+    const d0=document.getElementById('ettD0'), d1=document.getElementById('ettD1');
+    const cssv=k=>getComputedStyle(document.documentElement).getPropertyValue(k).trim();
+    const dts=v.points.map(p=>p.d.slice(0,10));
+    if(!dts.length){svg.innerHTML=''; if(d0)d0.textContent=''; if(d1)d1.textContent=''; return;}
+    const minD=dts.reduce((a,b)=>a<b?a:b), maxD=dts.reduce((a,b)=>a>b?a:b);
+    const weeks=spanKeys(minD,maxD,'week'), wi={}; weeks.forEach((k,i)=>wi[k]=i);
+    const sum=weeks.map(()=>0), cnt=weeks.map(()=>0);
+    v.points.forEach(p=>{const i=wi[dkey(p.d,'week')]; if(i==null)return; sum[i]+=(p.to||0); cnt[i]++;});
+    const mean=weeks.map((_,i)=>cnt[i]?sum[i]/cnt[i]:null);
+    let lo=0,hi=0; mean.forEach(x=>{if(x!=null){lo=Math.min(lo,x);hi=Math.max(hi,x);}});
+    const pad=(hi-lo)*0.25||0.08; lo-=pad; hi+=pad; if(hi<=lo){hi=0.1;lo=-0.1;}
+    const maxC=Math.max(1,...cnt), n=weeks.length, n1=Math.max(1,n-1);
+    const W=1000,H=150,mT=12,mB=12,mL=8,mR=8;
+    const X=i=>mL+(n<2?(W-mL-mR)/2:i/n1*(W-mL-mR)), Y=val=>mT+(hi-val)/(hi-lo)*(H-mT-mB);
+    const y0=Y(0), off=Math.max(0,Math.min(1,(y0-mT)/(H-mT-mB)));
+    const red=cssv('--accent')||'#b02a37', blue=cssv('--indigo')||'#2a78d6', ink=cssv('--ink');
+    let g='<defs><linearGradient id="ettFill" x1="0" y1="0" x2="0" y2="1">'
+      +`<stop offset="0" stop-color="${red}" stop-opacity="0.32"/>`
+      +`<stop offset="${off.toFixed(3)}" stop-color="${red}" stop-opacity="0.05"/>`
+      +`<stop offset="${off.toFixed(3)}" stop-color="${blue}" stop-opacity="0.05"/>`
+      +`<stop offset="1" stop-color="${blue}" stop-opacity="0.32"/></linearGradient></defs>`;
+    const bw=Math.max(1.5,(W-mL-mR)/n*0.5);
+    cnt.forEach((c,i)=>{ if(!c) return; const h=c/maxC*(H-mT-mB)*0.5;
+      g+=`<rect x="${(X(i)-bw/2).toFixed(1)}" y="${(H-mB-h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="0.8" fill="${cssv('--grid')}" opacity="0.55"/>`;});
+    let runs=[],cur=[];
+    mean.forEach((val,i)=>{ if(val==null){ if(cur.length){runs.push(cur);cur=[];} } else cur.push(i); });
+    if(cur.length)runs.push(cur);
+    runs.forEach(run=>{
+      if(run.length<2){ const i=run[0]; g+=`<circle cx="${X(i).toFixed(1)}" cy="${Y(mean[i]).toFixed(1)}" r="3" fill="${ink}"/>`; return; }
+      const pts=run.map(i=>`${X(i).toFixed(1)} ${Y(mean[i]).toFixed(1)}`);
+      g+=`<path d="M${X(run[0]).toFixed(1)} ${y0.toFixed(1)}L${pts.join('L')}L${X(run[run.length-1]).toFixed(1)} ${y0.toFixed(1)}Z" fill="url(#ettFill)" stroke="none"/>`;
+      g+=`<path d="M${pts.join('L')}" fill="none" stroke="${ink}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>`;
+    });
+    g+=`<line x1="0" y1="${y0.toFixed(1)}" x2="${W}" y2="${y0.toFixed(1)}" class="ett-zero" vector-effect="non-scaling-stroke"/>`;
+    svg.setAttribute('viewBox',`0 0 ${W} ${H}`); svg.innerHTML=g;
+    if(d0)d0.textContent=dlabel(weeks[0],'week');
+    if(d1)d1.textContent=dlabel(weeks[n-1],'week');
+  }
   function renderChips(v){
     const box=document.getElementById('streamTopics'); if(!box) return;
     const topics=CL.filter(c=>c.id!==-1);
@@ -1412,6 +1551,24 @@ _EMB_SCRIPT = r"""
       el.onclick=()=>{const id=+el.dataset.c; hidden.has(id)?hidden.delete(id):hidden.add(id);
         el.classList.toggle('off'); draw();};              // map legend filters the map only
     });
+    // weekly article counts per topic -> sparkline + momentum (recent weeks vs prior)
+    const _dts=v.points.map(p=>p.d.slice(0,10));
+    const _minD=_dts.reduce((a,b)=>a<b?a:b,_dts[0]||''), _maxD=_dts.reduce((a,b)=>a>b?a:b,_dts[0]||'');
+    const _weeks=_minD?spanKeys(_minD,_maxD,'week'):[]; const _wi={}; _weeks.forEach((k,i)=>_wi[k]=i);
+    const SER={}; CL.forEach(c=>SER[c.id]=_weeks.map(()=>0));
+    v.points.forEach(p=>{const i=_wi[dkey(p.d,'week')]; if(i!=null&&SER[p.c])SER[p.c][i]++;});
+    const spark=(a,color)=>{const n=a.length; if(!n) return '<svg class="emb-spark" viewBox="0 0 58 16"></svg>';
+      const mx=Math.max(1,...a), W=58,H=16; const pts=a.map((c,i)=>`${(n<2?0:i/(n-1)*W).toFixed(1)},${(H-1.5-c/mx*(H-3)).toFixed(1)}`).join(' ');
+      return `<svg class="emb-spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.5"/></svg>`;};
+    const mom=a=>{const n=a.length; if(n<2) return {dir:'flat',pct:0};
+      const w=Math.max(1,Math.min(3,Math.floor(n/2)));
+      const recent=a.slice(n-w).reduce((x,y)=>x+y,0)/w;
+      const pr=a.slice(Math.max(0,n-2*w),n-w), prior=pr.length?pr.reduce((x,y)=>x+y,0)/pr.length:0;
+      if(!prior&&!recent) return {dir:'flat',pct:0};
+      const pct=prior>0?Math.round((recent-prior)/prior*100):100;
+      return {dir:pct>20?'up':pct<-20?'down':'flat', pct};};
+    const momBadge=a=>{const m=mom(a); const ar=m.dir==='up'?'▲':m.dir==='down'?'▼':'→';
+      return `<span class="emb-mom ${m.dir}" title="recent weeks vs the prior weeks">${ar} ${m.pct>0?'+':''}${m.pct}%</span>`;};
     // discovered-topics list: click a topic to expand the articles inside it
     const artsFor = id => v.points.filter(p=>p.c===id)
       .sort((a,b)=> (a.d<b.d?1:a.d>b.d?-1:0))          // most recent first
@@ -1424,23 +1581,16 @@ _EMB_SCRIPT = r"""
       return `<li class="emb-topic-item">`
         +`<div class="emb-topic" data-c="${c.id}"><span class="caret">▸</span>`
         +`<span class="dot" style="background:${COL[c.id]}"></span>`
-        +`<span class="kw">${kw}</span><span class="ct">${c.size} stories</span></div>`
+        +`<span class="kw">${kw}</span>`+spark(SER[c.id]||[],COL[c.id])+momBadge(SER[c.id]||[])+`<span class="ct">${c.size} stories</span></div>`
         +`<ul class="emb-arts" id="arts-${c.id}">${artsFor(c.id)}</ul></li>`;
     }).join('');
     document.querySelectorAll('#embTop .emb-topic').forEach(el=>{
       el.onclick=()=>{const ul=document.getElementById('arts-'+el.dataset.c);
         const open=ul.classList.toggle('open'); el.classList.toggle('open',open);};
     });
-    // anomalies (most isolated)
-    const li = arr => arr.map(p=>{
-      const nm=NAME[p.c]&&NAME[p.c]!=='Other'?`<span class="emb-badge">${NAME[p.c]}</span>`:'';
-      return `<li><a href="${p.u}" target="_blank" rel="noopener">${nm}${p.h}<span class="src">${p.s} · ${p.d}</span></a></li>`;
-    }).join('');
-    const anom=v.points.slice().sort((a,b)=>b.iso-a.iso).slice(0,ANOM_N);
-    document.getElementById('embAnomH').textContent=`Anomalies — the ${anom.length} most isolated stories`;
-    document.getElementById('embAnom').innerHTML = anom.length?li(anom):'<li>none</li>';
     renderChips(v); renderStream(v); setupStream();
     renderTone(v);
+    renderToneTrend(v);
     layout(); draw();
   }
   function layout(){
@@ -1469,7 +1619,7 @@ _EMB_SCRIPT = r"""
   cvs.addEventListener('mousemove',e=>{const rc=cvs.getBoundingClientRect(),mx=e.clientX-rc.left,my=e.clientY-rc.top;
     const hh=nearest(mx,my); if(hh!==hover){hover=hh;draw();}
     if(hh>=0){const p=P[hh];cvs.style.cursor='pointer';
-      tip.innerHTML=`<b>${p.h}</b><span class="m">${p.s} · ${p.d}<br>topic: ${NAME[p.c]||'—'} · isolation ${p.iso}</span>`;
+      tip.innerHTML=`<b>${p.h}</b><span class="m">${p.s} · ${p.d}<br>topic: ${NAME[p.c]||'—'}</span>`;
       tip.style.opacity=1; let tx=mx+16,ty=my+16;
       if(tx+tip.offsetWidth>wrap.clientWidth)tx=mx-tip.offsetWidth-16;
       if(ty+tip.offsetHeight>cvs.clientHeight)ty=my-tip.offsetHeight-16;
@@ -1487,158 +1637,16 @@ _EMB_SCRIPT = r"""
 """
 
 
-# ── in-browser semantic search (transformers.js) ─────────────────────────────
-# A SMALL embedding model whose transformers.js twin runs client-side, so the static
-# page can do true semantic search with no server. We embed the corpus here with
-# fastembed and ship int8-quantised vectors; the browser embeds only the live query.
-SEARCH_MODEL_PY = "BAAI/bge-small-en-v1.5"       # fastembed id used to embed the corpus
-SEARCH_MODEL_JS = "Xenova/bge-small-en-v1.5"     # transformers.js twin, loaded in-browser
-# BGE retrieval convention: prefix the QUERY (not the passages) with this instruction.
-SEARCH_QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages: "
-
-
-def _build_search_index(df, model=SEARCH_MODEL_PY):
-    """Embed the corpus with the small model and pack it for the browser. Vectors are
-    unit-normalised, int8-quantised (×127) and base64'd to keep the inline payload small
-    (~0.5 KB/article). Returns a JSON-able dict, or None if the embed stack is missing."""
-    import base64
-    urls = df["url"].tolist()
-    texts = (df["headline"].fillna("") + ". " + df["body"].fillna("")).tolist() \
-        if "body" in df.columns else df["headline"].fillna("").tolist()
-    emb = get_embeddings(urls, texts, "search", model)   # (n, dim), unit-norm, cached by URL
-    q = np.clip(np.round(emb * 127.0), -127, 127).astype(np.int8)
-    b64 = base64.b64encode(q.tobytes()).decode("ascii")
-    meta = [{"h": r.headline, "u": r.url, "s": config.SRC_LABEL[r.source],
-             "d": str(r.scrape_date)} for r in df.itertuples()]
-    print(f"[search] packed {emb.shape[0]} vectors × {emb.shape[1]}d int8 ({len(b64)//1024} KB b64)")
-    return {"modelJs": SEARCH_MODEL_JS, "instruction": SEARCH_QUERY_INSTRUCTION,
-            "dim": int(emb.shape[1]), "n": int(emb.shape[0]), "scale": 127.0,
-            "b64": b64, "meta": meta}
-
-
-SEARCH_CSS = """
-/* in-browser semantic search (transformers.js) */
-.sr-wrap{padding:14px 20px 18px;}
-.sr-input{width:100%;box-sizing:border-box;padding:12px 15px;font-size:15px;border:2px solid var(--gold);
-  border-radius:8px;background:var(--panel);color:var(--ink);font-family:inherit;}
-.sr-input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent);}
-.sr-status{min-height:16px;margin:8px 2px 0;font-size:12px;color:var(--muted);}
-.sr-results{list-style:none;margin:10px 0 0;padding:0;max-height:420px;overflow:auto;}
-.sr-results li{padding:9px 0;border-top:1px solid var(--border2);font-size:13.5px;}
-.sr-results li:first-child{border-top:0;}
-.sr-results li.sr-empty{color:var(--faint);border-top:0;}
-.sr-results a{color:var(--ink);text-decoration:none;display:block;}
-.sr-results a:hover{color:var(--accent);}
-.sr-results .src{display:block;font-size:10.5px;letter-spacing:.05em;text-transform:uppercase;
-  color:var(--faint);margin-top:3px;}
-.sr-note{margin:12px 2px 0;font-size:11px;color:var(--faint);line-height:1.45;}
-"""
-
-SEARCH_SECTION = """
-    <p class="section-h"><svg class="sec-sign" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="M13 13 L17.5 17.5"/></svg> Search — find stories by meaning</p>
-    <section class="panel">
-      <div class="panel-h">
-        <h2>Semantic search</h2>
-        <span class="hint mono">ranked by meaning, not keywords · runs in your browser</span>
-      </div>
-      <div class="sr-wrap">
-        <input id="srInput" class="sr-input" type="search" autocomplete="off" spellcheck="false"
-          placeholder="e.g. drone incursions over NATO airspace" aria-label="Semantic search">
-        <div class="sr-status mono" id="srStatus"></div>
-        <ul class="sr-results" id="srResults"></ul>
-        <p class="sr-note">Runs entirely in your browser via <b>transformers.js</b> — your query is embedded with the same <b>BGE</b> family used to build the map and matched against the articles by cosine similarity. The first search downloads a small model (~30&nbsp;MB) from a CDN and caches it; after that it works offline. The rest of the page needs no network at all.</p>
-      </div>
-    </section>
-"""
-
-_SEARCH_SCRIPT = r"""
-(function(){
-  const SD = __SEARCH_DATA__;
-  const box = document.getElementById('srInput');
-  if(!box || !SD || !SD.b64) return;
-  const dim=SD.dim, n=SD.n, scale=SD.scale||127;
-  let I8;                                            // n*dim int8 doc vectors
-  try{
-    const bin=atob(SD.b64); const u8=new Uint8Array(bin.length);
-    for(let i=0;i<bin.length;i++) u8[i]=bin.charCodeAt(i);
-    I8=new Int8Array(u8.buffer);
-  }catch(e){ return; }
-  const status=document.getElementById('srStatus');
-  const out=document.getElementById('srResults');
-  let extractor=null, loading=false;
-
-  async function ensureModel(){
-    if(extractor) return extractor;
-    if(loading) return null;
-    loading=true;
-    status.textContent='Loading the search model (one-time ~30 MB download)…';
-    try{
-      const T = await import('https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2');
-      T.env.allowLocalModels=false; T.env.useBrowserCache=true;
-      extractor = await T.pipeline('feature-extraction', SD.modelJs, {quantized:true});
-      status.textContent=''; return extractor;
-    }catch(e){
-      status.textContent='Search needs a one-time model download and a network connection — it looks unavailable right now.';
-      loading=false; return null;
-    }
-  }
-
-  function render(results){
-    if(!results.length){ out.innerHTML='<li class="sr-empty">No matches.</li>'; return; }
-    out.innerHTML = results.map(r=>
-      `<li><a href="${r.u}" target="_blank" rel="noopener">${r.h}`
-      +`<span class="src">${r.s} · ${r.d} · score ${r.score.toFixed(3)}</span></a></li>`).join('');
-  }
-
-  async function run(){
-    const qtext=box.value.trim();
-    if(qtext.length<2){ out.innerHTML=''; status.textContent=''; return; }
-    const ex=await ensureModel(); if(!ex) return;
-    status.textContent='Searching…';
-    let qv;
-    try{
-      const res=await ex((SD.instruction||'')+qtext,{pooling:'mean',normalize:true});
-      qv=res.data;                                   // Float32Array length dim (unit-norm)
-    }catch(e){ status.textContent='Could not embed the query.'; return; }
-    const scores=new Float32Array(n);
-    for(let i=0;i<n;i++){
-      let dot=0, nrm=0; const base=i*dim;
-      for(let k=0;k<dim;k++){ const dv=I8[base+k]/scale; dot+=qv[k]*dv; nrm+=dv*dv; }
-      scores[i]= nrm>0 ? dot/Math.sqrt(nrm) : 0;      // cosine (docs re-normalised after dequant)
-    }
-    const order=Array.from({length:n},(_,i)=>i).sort((a,b)=>scores[b]-scores[a]).slice(0,12);
-    render(order.map(i=>Object.assign({score:scores[i]}, SD.meta[i])));
-    status.textContent='';
-  }
-
-  let t=null;
-  box.addEventListener('input',()=>{ clearTimeout(t); t=setTimeout(run,300); });
-  box.addEventListener('keydown',e=>{ if(e.key==='Enter'){ clearTimeout(t); run(); } });
-})();
-"""
-
-
 def build_report_fragment(df, model=DEFAULT_MODEL, **_ignored):
     """Return (css, html, script) to splice into the main report. df must carry
-    'body' (from pipeline.fetch_all). Topics are discovered here, independent of
-    the keyword themes, so no theme names are needed. Extra kwargs are accepted
-    and ignored for backward-compatible callers."""
+    'body' (from pipeline.fetch_all). Topics are discovered here from the
+    embeddings, so no theme names are needed. Extra kwargs are accepted and
+    ignored for backward-compatible callers."""
     import json
     payload = {sc: build_view(df, sc, model) for sc in SCOPES}
     data_js = json.dumps(payload, ensure_ascii=False)
     script = _EMB_SCRIPT.replace("__EMB_DATA__", data_js)
     css, html = EMB_CSS, _EMB_SECTION
-    # Optional in-browser semantic search (transformers.js). Never fatal: a failure here
-    # must not cost us the (already-built) topic sections, so it's its own try/except.
-    try:
-        sidx = _build_search_index(df)
-        if sidx:
-            css = css + SEARCH_CSS
-            html = SEARCH_SECTION + html             # search bar first, above discovered topics
-            script = script + "\n" + _SEARCH_SCRIPT.replace(
-                "__SEARCH_DATA__", json.dumps(sidx, ensure_ascii=False))
-    except Exception as e:
-        print(f"[search] in-browser search index skipped ({type(e).__name__}: {e})")
     return css, html, script
 
 

@@ -68,9 +68,9 @@ Only the **English editions** are scraped.
                                                         ▼
                                             ┌───────────────────────┐
                                             │  topic_analysis.py     │  filter → fetch bodies →
-                                            │                        │  keyword themes + word freq →
+                                            │                        │  word frequency →
                                             │                        │  spaCy NER → embeddings
-                                            │                        │  (BERTopic/HDBSCAN) + search →
+                                            │                        │  (HDBSCAN) →
                                             │                        │  build
                                             └───────────┬───────────┘
                                                         ▼
@@ -96,18 +96,17 @@ baltics-nordics-monitor/
 │   ├── baltics-monitor.html           #   the report — full self-contained page (THIS is published)
 │   ├── baltics-monitor-artifact.html  #   content-only variant (no <html>/<head>; for embedding)
 │   ├── baltics-monitor-data.json      #   the computed data behind the page
-│   ├── baltics-monitor-clustered.csv  #   every matched article tagged with its theme(s)
+│   ├── baltics-monitor-articles.csv   #   every matched article (url, headline, source, date)
 │   ├── body_cache.json                #   COMMITTED — scraped article bodies keyed by URL (download once)
-│   └── emb_cache/                     #   COMMITTED — cached embeddings, keyed by URL (incremental)
+│   └── emb_cache/                     #   COMMITTED — cached embeddings + NLI relevance scores, keyed by URL
 │
 │   # ── the pipeline, split into focused modules (edit whichever part you mean) ──
 ├── topic_analysis.py                  # thin CLI entrypoint — just wires the steps together
-├── config.py                          # sources, the KEYWORDS filter, THEME buckets, palette
-├── pipeline.py                        # load → filter → fetch → analyse (keyword buckets + word freq)
+├── config.py                          # sources, the article-selection settings (NLI_* + KEYWORDS) + palette
+├── pipeline.py                        # load+dedupe → regex filter (fallback) → fetch → analyse (word frequency)
 ├── ner.py                             # spaCy named-entity extraction (people / orgs / places)
 ├── render.py                          # assembles the self-contained page (embeddings folded in)
-├── embeddings_analysis.py             # semantic layer: fastembed → UMAP → BERTopic/HDBSCAN,
-│                                      #   + the in-browser transformers.js search index
+├── embeddings_analysis.py             # semantic layer: NLI relevance filter, fastembed → UMAP → HDBSCAN (BERTopic optional),
 ├── assets.py                          # loads the three front-end files below
 ├── assets/                            # THE FRONT-END — edit these directly
 │   ├── report.css                     #   styles
@@ -122,9 +121,9 @@ baltics-nordics-monitor/
 └── .github/workflows/                 # the once-a-day automation
 ```
 
-The embeddings + search sections are now part of the main page (after the keyword-bucket,
-timeline and entity sections), not a separate file. Build a fast, embeddings-free page
-locally (keyword-bucket / timeline / entity sections only) with
+The embeddings sections are now part of the main page (after the numbers,
+timeline, words and entity sections), not a separate file. Build a fast, embeddings-free
+page locally (numbers / timeline / words / entity sections only) with
 `python topic_analysis.py --no-embed`.
 
 ## How it works, step by step
@@ -146,36 +145,39 @@ Two of the three are easy; one is not:
 
 ### 2. Analyse & build the report (`topic_analysis.py`)
 
-1. **Load** the three master CSVs, dedupe by URL. A load-time `ftfy` pass repairs any
+1. **Load** the three master CSVs and dedupe on a **canonical article id** (each source's
+   stable numeric id — ERR `news.err.ee/<id>/…`, LRT `…/19/<id>/…`, LSM `….a<id>`), so a
+   story that gets re-slugged in place (same id, new URL — e.g. `2-years` → `two-years`)
+   collapses to one row instead of appearing twice. A load-time `ftfy` pass repairs any
    mojibake that slipped into older rows (see the note below on `lrt_lt`).
-2. **Filter** headlines to the defence/geopolitics keyword set (Ukraine, Russia, NATO,
-   drones, border, brigade, ammunition, smuggling, China, sabotage, …) — a single
-   case-insensitive regex (`config.KEYWORDS`) matched against the **headline only**.
+2. **Select the relevant articles** — decide which headlines are about geopolitics /
+   security / defence. The default (`--filter nli`) is a **zero-shot NLI model**
+   (`Xenova/nli-deberta-v3-base`, ONNX int8, run on the same `tokenizers` + `onnxruntime`
+   stack as the embeddings — no torch): a headline is kept if the model *entails* the
+   hypothesis in `config.NLI_HYPOTHESIS` with P ≥ `config.NLI_THRESHOLD`. It judges meaning,
+   so it catches stories a word list misses (and rejects false friends like a "drill" that
+   is dental). The model and the per-article score are cached in `analysis/emb_cache/`, so
+   only new headlines are scored each run. Two fallbacks remain: `--filter hybrid` (the old
+   `config.KEYWORDS` regex UNION embedding similarity to `config.DEFENCE_ANCHORS`) and
+   `--filter regex` (headline `KEYWORDS` only); nli/hybrid also degrade to regex if their
+   model stack is unavailable (e.g. offline CI).
 3. **Per-country share** — how many of each source's headlines matched (`matched ÷ total`),
    plus each source's date range (the country map + the "defence share" numbers).
 4. **Fetch the full article body** for each matched article (8 in parallel; failures
    skipped). Bodies are **cached by URL** in `analysis/body_cache.json`, so the first run
    downloads everything and later runs fetch only the *newly matched* articles — the slow
    download happens once. Bodies feed the theme tagging, the entity text and the embeddings.
-5. **Assign keyword-bucket themes** — hand-authored regex buckets, **not** clustering.
-   Each article is tagged with **every** bucket its words hit (headline weighted ×3 over
-   body) and coloured by the strongest, so it can appear under more than one theme
-   (*multi-label*). Buckets: Ukraine, Russia & Kremlin, NATO & defence, Drones & airspace,
-   Border & migration, Hybrid warfare, China & Indo-Pacific, or "Other defence". "NATO &
-   defence" is the broad catch-all, so it loses scoring ties to a more specific theme.
-   *(There is no TF-IDF / SVD / t-SNE / KMeans here any more — the old vector layout and
-   clustering were removed; the semantic map now lives entirely in the embeddings step.)*
-6. **Keyword frequency** — count, across the **headlines**, in how many articles each word
+5. **Keyword frequency** — count, across the **headlines**, in how many articles each word
    appears (document frequency, not total hits), after dropping stopwords + the Baltic
    countries' own names/capitals and merging variants (russia/russian → russia, drones →
    drone, …). Top 16 terms, each keeping the list of articles that use it.
-7. **Named entities** (`ner.py`) — spaCy (`en_core_web_sm`) pulls people / organizations /
+6. **Named entities** (`ner.py`) — spaCy (`en_core_web_sm`) pulls people / organizations /
    places from headline + body for the entity network (degrades to none if spaCy is absent).
-8. **Embeddings layer** (`embeddings_analysis.py`, below) — discovered topics, escalation
-   tone, and the in-browser search index.
-9. **Render** (`render.py`) the report to `analysis/baltics-monitor.html` (+ the JSON, the
-   tagged CSV, and the content-only artifact variant). The embeddings + search sections are
-   spliced in here, after the keyword-bucket / timeline / entity sections.
+7. **Embeddings layer** (`embeddings_analysis.py`, below) — discovered topics, escalation
+   tone, and the topic-river streamgraph.
+8. **Render** (`render.py`) the report to `analysis/baltics-monitor.html` (+ the JSON, the
+   tagged CSV, and the content-only artifact variant). The embeddings sections are
+   spliced in here, after the numbers / timeline / words / entity sections.
 
 > **Why the `lrt_lt` CSV used to look mangled.** The LRT scraper fetched its homepage with
 > `requests` and parsed `response.text`; when the server omits a charset, `requests` guesses
@@ -191,14 +193,14 @@ no external requests — so it works as a plain file, in an email, or embedded a
 ### The embeddings sections (`embeddings_analysis.py`)
 
 `embeddings_analysis.py` runs the modern "semantic" stack from the
-[DataHarvest 2026 workshop](https://github.com/resolveworks/dataharvest2026)
-**alongside** the curated themes — it does **not** replace them. Its sections are now
-**part of the main page** (spliced in after the keyword-bucket sections). It runs by
+[DataHarvest 2026 workshop](https://github.com/resolveworks/dataharvest2026). Its sections
+are now **part of the main page** (spliced in after the other sections). It runs by
 default; pass `--no-embed` for a fast, embeddings-free local build:
 
 ```bash
-venv/Scripts/python.exe topic_analysis.py             # full page (with embeddings + search)
-venv/Scripts/python.exe topic_analysis.py --no-embed  # fast: keyword-bucket / timeline / entity sections only
+venv/Scripts/python.exe topic_analysis.py             # full page (NLI article selection + embeddings)
+venv/Scripts/python.exe topic_analysis.py --no-embed  # fast: numbers / timeline / words / entity sections only
+venv/Scripts/python.exe topic_analysis.py --filter regex   # skip the NLI model: headline KEYWORDS only
 # lighter embedding model (bge-base instead of the default bge-large):
 venv/Scripts/python.exe topic_analysis.py --embed-model BAAI/bge-base-en-v1.5
 # or run the module on its own -> analysis/embeddings-prototype.html
@@ -213,22 +215,18 @@ What it does (scope = `content`, i.e. headline + body):
    doesn't, the old vector is reused until that URL next appears new.)*
 2. **UMAP → 2-D** map with `metric="cosine"` (compare *directions*, not distance — in high
    dimensions Euclidean distance collapses; embedding meaning lives in the angle).
-3. **Cluster** with **BERTopic** when installed, else a hand-rolled **UMAP → 5-D → HDBSCAN**
-   (identical recipe). `cluster == -1` are **outliers**; borderline noise is then folded into
+3. **Cluster** with a hand-rolled **UMAP → 5-D → HDBSCAN** (`cluster_selection_method="leaf"`,
+   `min_cluster_size ≈ n/26`). BERTopic would run this *same* recipe if installed — it is **not
+   installed by default**, and CI forces the light path, so HDBSCAN is what actually runs.
+   `cluster == -1` are **outliers**; borderline noise is then folded into
    the nearest cluster, à la BERTopic's `reduce_outliers`. Set `BALTICS_NO_BERTOPIC=1` to
    force the built-in path.
 4. **Label** each cluster with a KeyBERT-style, class-based-TF-IDF phrase (the term whose
    *meaning* sits closest to the cluster centroid), and **track topics across days** so a
    topic keeps its name + colour build to build.
-5. **Escalation-tone** scoring per article (cosine to anchor phrases), a **topic-river**
-   streamgraph, and an **anomalies** list of the most isolated stories.
+5. **Escalation-tone** scoring per article (cosine to anchor phrases) and a **topic-river**
+   streamgraph.
 
-**In-browser semantic search (transformers.js).** The corpus is also embedded with a small
-model (`BAAI/bge-small-en-v1.5`) whose weights are int8-quantised and inlined (~0.5 KB/article).
-The search box embeds *your query* client-side with the transformers.js twin
-(`Xenova/bge-small-en-v1.5`, loaded on first use from a CDN) and ranks articles by cosine
-similarity. This is the one feature that touches the network — and only when you search; the
-model is cached after the first (~30 MB) download and the rest of the page needs no network.
 
 **Model & install.** Default is `BAAI/bge-large-en-v1.5` via **fastembed** (ONNX, no torch —
 top of the English [MTEB leaderboard](https://huggingface.co/spaces/mteb/leaderboard));
@@ -237,13 +235,12 @@ scikit-learn ≥1.9; the extra deps are `umap-learn`, `fastembed` and (optional)
 (plus `sentence-transformers` only if you pick a model fastembed lacks). Text is the
 broadcasters' **English** editions, so an English model fits.
 
-> **Read it as an aid, not the primary labels:** cluster names are unstable run-to-run and a
-> many-cluster scatter can't be made colour-blind-safe by colour alone. It's a
-> **navigation / anomaly-finding** aid — the curated keyword buckets remain the primary,
-> stable themes. Every heavy dep (`fastembed`, `umap-learn`, `bertopic`) is imported lazily
-> and installed in a **non-fatal** CI step: if any fails, the page falls back cleanly
-> (BERTopic → built-in HDBSCAN; whole embedding stack missing → keyword-bucket page with no
-> embeddings/search).
+> **Read cluster names as an aid, not gospel:** they are unstable run-to-run and a
+> many-cluster scatter can't be made colour-blind-safe by colour alone — so the topic map is
+> a **topic-navigation** aid. Every heavy dep (`fastembed`, `umap-learn`,
+> `bertopic`) is imported lazily and installed in a **non-fatal** CI step: if any fails, the
+> page falls back cleanly (BERTopic → built-in HDBSCAN; whole embedding stack missing → the
+> page builds with no embeddings sections).
 
 ## The report — what's on the page
 
@@ -257,21 +254,16 @@ Top to bottom:
    Defence headlines per day, stacked by country; drag the range handles to zoom and
    click a span to list its articles. A legend toggles each country on/off.
 3. **The words — what comes up most.**
-   A bar chart of the most frequent headline terms; click a word to list the articles
-   whose headline contains it (newest first).
+   A lollipop chart of the most frequent headline terms (ranked); click a word to list the
+   articles whose headline contains it (newest first).
 4. **The players — who is named beside whom.**
    The spaCy entity network (people / orgs / places; an edge = a shared article), with a
    web view, a co-occurrence matrix view, and a per-entity dossier (mentions, tone, weekly
    trend, country split, neighbours).
-5. **Search — find stories by meaning.**
-   A semantic search box (transformers.js, in-browser) that ranks articles by meaning
-   rather than keywords.
-6. **Discovered topics — clusters found by meaning.**
-   A single panel titled *"Topic map & anomalies"* (one heading, no repeated "topics"
-   labels): the embeddings map (BERTopic/HDBSCAN topics, coloured and labelled), a
-   topic-river streamgraph, an escalation-tone heatmap, the clickable topic list beneath
-   the map, and an anomalies list. Built from the text, *independent* of the keyword
-   buckets.
+5. **Discovered topics — clusters found by meaning.**
+   A single panel titled *"Topic map"*: the embeddings map (HDBSCAN topics,
+   coloured and labelled), a topic-river streamgraph, an escalation-tone heatmap, and the
+   clickable topic list beneath the map. Built directly from the article embeddings.
 
 The design is a deliberate **Baltic woven-textile** look — a madder-red + gold + cream
 palette (deep-wine in dark mode), a patterned masthead, gold-framed panels, folk-sign
@@ -287,8 +279,8 @@ venv/Scripts/python -m pip install jupyter lxml pandas requests beautifulsoup4 h
 venv/Scripts/python -m playwright install chromium
 # analysis extras (headline mojibake repair + spaCy entities)
 venv/Scripts/python -m pip install ftfy spacy && venv/Scripts/python -m spacy download en_core_web_sm
-# semantic layer (embeddings + search + BERTopic clustering); all optional — the build
-# degrades gracefully if any are missing. transformers.js needs NO install (CDN, in-browser).
+# semantic layer (embeddings + HDBSCAN clustering); all optional — the build
+# degrades gracefully if any are missing.
 venv/Scripts/python -m pip install fastembed umap-learn bertopic
 
 # scrape (run each notebook), then build the report
@@ -316,8 +308,9 @@ collide:
   (`0 */2 * * *`). Installs Playwright + Chromium, executes the three scraper notebooks,
   and commits the refreshed `data/` back to **this** repo. It does **not** build the page.
 - **`.github/workflows/dashboard.yml`** (`dashboard`) — **twice a day, on odd hours**
-  (01:00 and 13:00 UTC). Installs the analysis deps (core must-succeed; embeddings, NER,
-  BERTopic and the LLM-labeller each in their own optional `continue-on-error` step), runs
+  (01:00 and 13:00 UTC). Installs the analysis deps (core must-succeed; embeddings, the NLI
+  relevance filter, NER and the LLM-labeller each in their own optional `continue-on-error`
+  step, with the NLI model cached across runs), runs
   `topic_analysis.py`, commits the refreshed `analysis/` back to this repo, and
   **publishes** the report to the website repo (next section).
 
