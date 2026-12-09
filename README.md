@@ -70,7 +70,7 @@ Only the **English editions** are scraped.
                                             │  topic_analysis.py     │  filter → fetch bodies →
                                             │                        │  word frequency →
                                             │                        │  spaCy NER → embeddings
-                                            │                        │  (BERTopic/HDBSCAN) →
+                                            │                        │  (HDBSCAN) →
                                             │                        │  build
                                             └───────────┬───────────┘
                                                         ▼
@@ -98,15 +98,15 @@ baltics-nordics-monitor/
 │   ├── baltics-monitor-data.json      #   the computed data behind the page
 │   ├── baltics-monitor-articles.csv   #   every matched article (url, headline, source, date)
 │   ├── body_cache.json                #   COMMITTED — scraped article bodies keyed by URL (download once)
-│   └── emb_cache/                     #   COMMITTED — cached embeddings, keyed by URL (incremental)
+│   └── emb_cache/                     #   COMMITTED — cached embeddings + NLI relevance scores, keyed by URL
 │
 │   # ── the pipeline, split into focused modules (edit whichever part you mean) ──
 ├── topic_analysis.py                  # thin CLI entrypoint — just wires the steps together
-├── config.py                          # sources, the KEYWORDS filter + palette
-├── pipeline.py                        # load → filter → fetch → analyse (headline word frequency)
+├── config.py                          # sources, the article-selection settings (NLI_* + KEYWORDS) + palette
+├── pipeline.py                        # load+dedupe → regex filter (fallback) → fetch → analyse (word frequency)
 ├── ner.py                             # spaCy named-entity extraction (people / orgs / places)
 ├── render.py                          # assembles the self-contained page (embeddings folded in)
-├── embeddings_analysis.py             # semantic layer: fastembed → UMAP → BERTopic/HDBSCAN,
+├── embeddings_analysis.py             # semantic layer: NLI relevance filter, fastembed → UMAP → HDBSCAN (BERTopic optional),
 ├── assets.py                          # loads the three front-end files below
 ├── assets/                            # THE FRONT-END — edit these directly
 │   ├── report.css                     #   styles
@@ -145,11 +145,22 @@ Two of the three are easy; one is not:
 
 ### 2. Analyse & build the report (`topic_analysis.py`)
 
-1. **Load** the three master CSVs, dedupe by URL. A load-time `ftfy` pass repairs any
+1. **Load** the three master CSVs and dedupe on a **canonical article id** (each source's
+   stable numeric id — ERR `news.err.ee/<id>/…`, LRT `…/19/<id>/…`, LSM `….a<id>`), so a
+   story that gets re-slugged in place (same id, new URL — e.g. `2-years` → `two-years`)
+   collapses to one row instead of appearing twice. A load-time `ftfy` pass repairs any
    mojibake that slipped into older rows (see the note below on `lrt_lt`).
-2. **Filter** headlines to the defence/geopolitics keyword set (Ukraine, Russia, NATO,
-   drones, border, brigade, ammunition, smuggling, China, sabotage, …) — a single
-   case-insensitive regex (`config.KEYWORDS`) matched against the **headline only**.
+2. **Select the relevant articles** — decide which headlines are about geopolitics /
+   security / defence. The default (`--filter nli`) is a **zero-shot NLI model**
+   (`Xenova/nli-deberta-v3-base`, ONNX int8, run on the same `tokenizers` + `onnxruntime`
+   stack as the embeddings — no torch): a headline is kept if the model *entails* the
+   hypothesis in `config.NLI_HYPOTHESIS` with P ≥ `config.NLI_THRESHOLD`. It judges meaning,
+   so it catches stories a word list misses (and rejects false friends like a "drill" that
+   is dental). The model and the per-article score are cached in `analysis/emb_cache/`, so
+   only new headlines are scored each run. Two fallbacks remain: `--filter hybrid` (the old
+   `config.KEYWORDS` regex UNION embedding similarity to `config.DEFENCE_ANCHORS`) and
+   `--filter regex` (headline `KEYWORDS` only); nli/hybrid also degrade to regex if their
+   model stack is unavailable (e.g. offline CI).
 3. **Per-country share** — how many of each source's headlines matched (`matched ÷ total`),
    plus each source's date range (the country map + the "defence share" numbers).
 4. **Fetch the full article body** for each matched article (8 in parallel; failures
@@ -187,8 +198,9 @@ are now **part of the main page** (spliced in after the other sections). It runs
 default; pass `--no-embed` for a fast, embeddings-free local build:
 
 ```bash
-venv/Scripts/python.exe topic_analysis.py             # full page (with embeddings)
+venv/Scripts/python.exe topic_analysis.py             # full page (NLI article selection + embeddings)
 venv/Scripts/python.exe topic_analysis.py --no-embed  # fast: numbers / timeline / words / entity sections only
+venv/Scripts/python.exe topic_analysis.py --filter regex   # skip the NLI model: headline KEYWORDS only
 # lighter embedding model (bge-base instead of the default bge-large):
 venv/Scripts/python.exe topic_analysis.py --embed-model BAAI/bge-base-en-v1.5
 # or run the module on its own -> analysis/embeddings-prototype.html
@@ -203,8 +215,10 @@ What it does (scope = `content`, i.e. headline + body):
    doesn't, the old vector is reused until that URL next appears new.)*
 2. **UMAP → 2-D** map with `metric="cosine"` (compare *directions*, not distance — in high
    dimensions Euclidean distance collapses; embedding meaning lives in the angle).
-3. **Cluster** with **BERTopic** when installed, else a hand-rolled **UMAP → 5-D → HDBSCAN**
-   (identical recipe). `cluster == -1` are **outliers**; borderline noise is then folded into
+3. **Cluster** with a hand-rolled **UMAP → 5-D → HDBSCAN** (`cluster_selection_method="leaf"`,
+   `min_cluster_size ≈ n/26`). BERTopic would run this *same* recipe if installed — it is **not
+   installed by default**, and CI forces the light path, so HDBSCAN is what actually runs.
+   `cluster == -1` are **outliers**; borderline noise is then folded into
    the nearest cluster, à la BERTopic's `reduce_outliers`. Set `BALTICS_NO_BERTOPIC=1` to
    force the built-in path.
 4. **Label** each cluster with a KeyBERT-style, class-based-TF-IDF phrase (the term whose
@@ -247,7 +261,7 @@ Top to bottom:
    web view, a co-occurrence matrix view, and a per-entity dossier (mentions, tone, weekly
    trend, country split, neighbours).
 5. **Discovered topics — clusters found by meaning.**
-   A single panel titled *"Topic map"*: the embeddings map (BERTopic/HDBSCAN topics,
+   A single panel titled *"Topic map"*: the embeddings map (HDBSCAN topics,
    coloured and labelled), a topic-river streamgraph, an escalation-tone heatmap, and the
    clickable topic list beneath the map. Built directly from the article embeddings.
 
@@ -265,7 +279,7 @@ venv/Scripts/python -m pip install jupyter lxml pandas requests beautifulsoup4 h
 venv/Scripts/python -m playwright install chromium
 # analysis extras (headline mojibake repair + spaCy entities)
 venv/Scripts/python -m pip install ftfy spacy && venv/Scripts/python -m spacy download en_core_web_sm
-# semantic layer (embeddings + BERTopic clustering); all optional — the build
+# semantic layer (embeddings + HDBSCAN clustering); all optional — the build
 # degrades gracefully if any are missing.
 venv/Scripts/python -m pip install fastembed umap-learn bertopic
 
@@ -294,8 +308,9 @@ collide:
   (`0 */2 * * *`). Installs Playwright + Chromium, executes the three scraper notebooks,
   and commits the refreshed `data/` back to **this** repo. It does **not** build the page.
 - **`.github/workflows/dashboard.yml`** (`dashboard`) — **twice a day, on odd hours**
-  (01:00 and 13:00 UTC). Installs the analysis deps (core must-succeed; embeddings, NER,
-  BERTopic and the LLM-labeller each in their own optional `continue-on-error` step), runs
+  (01:00 and 13:00 UTC). Installs the analysis deps (core must-succeed; embeddings, the NLI
+  relevance filter, NER and the LLM-labeller each in their own optional `continue-on-error`
+  step, with the NLI model cached across runs), runs
   `topic_analysis.py`, commits the refreshed `analysis/` back to this repo, and
   **publishes** the report to the website repo (next section).
 
