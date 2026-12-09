@@ -95,6 +95,7 @@ SEMANTIC_FLOOR = 0.0
 # (no transformers/torch); the model and the per-article score are downloaded and
 # cached once, then reused. Edit the hypothesis freely — it is plain English.
 NLI_REPO = "Xenova/nli-deberta-v3-base"          # pre-exported ONNX mirror of deberta-v3-base NLI
+NLI_REVISION = "80a99030ce45a69a39ea2a6f50756d03859ff521"  # pin the exact commit for reproducibility
 NLI_FILE = "onnx/model_quantized.onnx"           # int8, ~180 MB; CPU-friendly
 NLI_HYPOTHESIS = "This text is about geopolitics, security, war, foreign policy or defence."
 NLI_THRESHOLD = 0.5                               # keep if P(relevant) >= this (0..1)

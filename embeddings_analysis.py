@@ -180,13 +180,14 @@ def _nli_engine():
     from tokenizers import Tokenizer
     import onnxruntime as ort
     repo = config.NLI_REPO
-    cfg = json.load(open(hf_hub_download(repo, "config.json"), encoding="utf-8"))
+    rev = getattr(config, "NLI_REVISION", None)   # pin an exact commit for reproducibility
+    cfg = json.load(open(hf_hub_download(repo, "config.json", revision=rev), encoding="utf-8"))
     id2label = {int(k): str(v).lower() for k, v in cfg["id2label"].items()}
-    tok = Tokenizer.from_file(hf_hub_download(repo, "tokenizer.json"))
+    tok = Tokenizer.from_file(hf_hub_download(repo, "tokenizer.json", revision=rev))
     tok.enable_truncation(max_length=256)
     pad = tok.token_to_id("[PAD]")
     tok.enable_padding(pad_id=pad if pad is not None else 0, pad_token="[PAD]")
-    sess = ort.InferenceSession(hf_hub_download(repo, config.NLI_FILE),
+    sess = ort.InferenceSession(hf_hub_download(repo, config.NLI_FILE, revision=rev),
                                 providers=["CPUExecutionProvider"])
     _NLI.update(
         tok=tok, sess=sess,

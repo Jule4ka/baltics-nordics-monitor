@@ -51,7 +51,7 @@ jobs:
       uses: actions/cache@v4
       with:
         path: ~/.cache/huggingface
-        key: hf-nli-${{ runner.os }}-xenova-nli-deberta-v3-base
+        key: hf-nli-${{ runner.os }}-xenova-nli-deberta-v3-base-80a99030
     - name: Install NER extra (optional — page omits the entities section if this fails)
       # spaCy + small English model power the "The players" people/orgs/places section.
       # continue-on-error + graceful fallback in ner.py mean a wheel/model gap just drops
