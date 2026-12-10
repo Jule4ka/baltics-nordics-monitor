@@ -424,7 +424,7 @@ def _cluster(emb, docs=None):
     # the cliff; as the corpus grows, n//30 eventually lands back on it and we get 2
     # topics "again". "leaf" selection instead keeps the leaf sub-clusters, decomposing
     # that mass into ~10-15 readable sub-topics and degrading smoothly with mcs.
-    mcs = max(6, n // 26)                              # ~10 well-separated topics (fewest "Other"); n//30→15, n//45→21
+    mcs = max(6, n // 30)                              # ~15 topics; n//26→10 (fewest "Other"), n//45→21
     if USE_BERTOPIC and docs is not None:
         labels = _cluster_bertopic(emb, docs, n, mcs)
         if labels is not None:
