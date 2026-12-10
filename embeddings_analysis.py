@@ -424,7 +424,7 @@ def _cluster(emb, docs=None):
     # the cliff; as the corpus grows, n//30 eventually lands back on it and we get 2
     # topics "again". "leaf" selection instead keeps the leaf sub-clusters, decomposing
     # that mass into ~10-15 readable sub-topics and degrading smoothly with mcs.
-    mcs = max(6, n // 30)                              # ~15 topics; n//26→10 (fewest "Other"), n//45→21
+    mcs = max(6, n // 36)                              # ~15 topics; n//26→10 (fewest "Other"), n//45→21
     if USE_BERTOPIC and docs is not None:
         labels = _cluster_bertopic(emb, docs, n, mcs)
         if labels is not None:
@@ -1243,7 +1243,7 @@ _EMB_SECTION = """
       </div>
       <div class="emb-tone">
         <h4>Escalation tone — is coverage heating up? <span class="tone-key"><i class="tk-neg"></i>de-escalation<i class="tk-mid"></i>baseline<i class="tk-pos"></i>escalation</span></h4>
-        <p class="tone-sub">Each story scored on an <b>escalation vs de-escalation</b> axis (cosine to anchor phrases in the same embedding space), <i>relative to this feed's own baseline</i>. Rows = discovered topics by week; the top <b>All coverage</b> row is the overall trend. Colour = mean tone; deeper red = more escalatory. Number = articles that week — <b>click any number to list those articles</b>.</p>
+        <p class="tone-sub">Each cell shows <b>two separate things</b>: the <b>number</b> is how many articles that topic had that week (volume), and the <b>colour</b> is their <b>average tone</b> on an escalation↔de-escalation axis — <b style="color:#d03b3b">red = more escalatory</b>, <b style="color:#2a78d6">blue = more diplomatic</b> — measured <i>relative to this feed's own baseline</i> (so red means "hotter than this feed usually runs", not simply "bad"). The two don't track each other: a quiet week with one war story glows red, a busy week full of talks reads blue. <b>Faint cells have only a story or two</b>, so their colour is muted (one article is noise). Rows = discovered topics by week; the top <b>All coverage</b> row is the overall trend. <b>Click any number to list those articles.</b></p>
         <div class="tone-heat" id="toneHeat"></div>
         <div class="emb-tip" id="toneTip"></div>
         <div class="tone-arts" id="toneArts"></div>
@@ -1499,8 +1499,12 @@ _EMB_SCRIPT = r"""
       const byW={}; cells.forEach(c=>byW[c.w]=c);
       let out='';
       for(let i=0;i<W;i++){const c=byW[i];
+        // Colour = mean tone, but FADED toward baseline when a week is thin: a 1-2 article
+        // cell is noise and shouldn't glow as loud as a busy week (full colour at >=4). The
+        // tooltip/data still carry the true tone (data-m); only the shown colour is muted.
+        const mt = c ? c.m*Math.min(1,c.n/4) : 0;
         out += c
-          ? `<div class="th-cell th-hit" style="background:${toneColor(c.m)};color:${toneInk(c.m)}" data-c="${id}" data-l="${label}" data-w="${i}" data-m="${c.m}" data-n="${c.n}">${c.n}</div>`
+          ? `<div class="th-cell th-hit" style="background:${toneColor(mt)};color:${toneInk(mt)}" data-c="${id}" data-l="${label}" data-w="${i}" data-m="${c.m}" data-n="${c.n}">${c.n}</div>`
           : `<div class="th-cell" style="background:transparent"></div>`;}
       return `<div class="th-row ${cls||''}"><div class="th-lab" title="${label}" style="color:${color||'var(--faint)'}">${label}</div><div class="th-cells">${out}</div></div>`;
     };
