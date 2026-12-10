@@ -70,11 +70,18 @@ jobs:
     - name: Build defence/geopolitics topic map from the latest committed data
       # ANTHROPIC_API_KEY (repo secret) enables the descriptive LLM topic labels;
       # without it the build still succeeds with the offline keyword labels.
+      # timeout-minutes bounds a hang (a healthy build finishes in a few minutes);
+      # if this step fails or times out, the run is still marked failed for the
+      # signal, but the commit + publish steps below run anyway (if: always()) so
+      # the last good committed HTML is still published rather than the site
+      # freezing on an ever-older build.
+      timeout-minutes: 30
       env:
         ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         BALTICS_NO_BERTOPIC: '1'   # stay on the light sklearn-HDBSCAN path (BERTopic not installed)
       run: python topic_analysis.py
     - name: Commit and push the rebuilt dashboard
+      if: always()
       run: |-
         git config user.name "Automated"
         git config user.email "actions@users.noreply.github.com"
@@ -90,6 +97,7 @@ jobs:
     # in conf.py). Then nikola build + github_deploy publishes it.
     # Requires a repo secret PAGES_PUSH_TOKEN: a PAT with write access to that repo.
     - name: Publish report to jule4ka.github.io (files/ + github_deploy)
+      if: always()
       env:
         PAGES_TOKEN: ${{ secrets.PAGES_PUSH_TOKEN }}
       run: |-
