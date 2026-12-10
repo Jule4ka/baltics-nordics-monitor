@@ -45,6 +45,14 @@ CACHE_DIR = os.path.join(config.OUT_DIR, "emb_cache")
 DEFAULT_MODEL = "BAAI/bge-large-en-v1.5"
 SCOPES = ("content",)
 
+# How many texts fastembed encodes per ONNX forward pass. fastembed's own default
+# is 256, which — with a 1024-dim/24-layer model like bge-large on long article
+# bodies — allocates multi-GB activation tensors in one shot and OOM-kills a small
+# CI runner whenever a build has a large backlog of NEW articles to embed (a cold
+# or stale cache). A small batch caps peak memory; at our volume the speed cost is
+# negligible. Override with BALTICS_EMBED_BATCH if a host has more/less headroom.
+EMBED_BATCH = max(1, int(os.environ.get("BALTICS_EMBED_BATCH", "16")))
+
 
 # ── embedding (incremental, cached by URL) ──────────────────────────────────
 def _slug(s):
@@ -65,7 +73,7 @@ def _encoder(model):
         te = TextEmbedding(model_name=model)          # raises if model unsupported
 
         def enc(texts):
-            return np.array(list(te.embed(list(texts))))
+            return np.array(list(te.embed(list(texts), batch_size=EMBED_BATCH)))
         return enc, "fastembed"
     except Exception as e:
         from sentence_transformers import SentenceTransformer
@@ -74,7 +82,8 @@ def _encoder(model):
         st = SentenceTransformer(model)
 
         def enc(texts):
-            return np.asarray(st.encode(list(texts), show_progress_bar=False))
+            return np.asarray(st.encode(list(texts), batch_size=EMBED_BATCH,
+                                        show_progress_bar=False))
         return enc, "sentence-transformers"
 
 
